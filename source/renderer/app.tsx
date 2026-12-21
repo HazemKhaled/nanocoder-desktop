@@ -72,7 +72,7 @@ import {projectPalette} from '@/renderer/project-palette';
 import {extractPromptHistory} from '@/renderer/prompt-history';
 import {ProjectSwitch} from '@/renderer/recent-projects';
 import {
-	FAILED_STATUSES,
+	blockedSendReason,
 	RecoveryTools,
 	TurnFailureNotice,
 } from '@/renderer/recovery-tools';
@@ -83,6 +83,7 @@ import {
 import {stepRetryFocus} from '@/renderer/retry-focus';
 import {defaultSide, visibleEntries} from '@/renderer/review-controller';
 import {type ReviewPanelHandle} from '@/renderer/review-panel';
+import {runtimeSetup} from '@/renderer/runtime-setup';
 import {SessionImportList} from '@/renderer/session-import-list';
 import {shouldOpenBrowserDefault} from '@/renderer/settings-controller';
 import {SidebarFooter} from '@/renderer/sidebar-footer';
@@ -265,6 +266,7 @@ export function App() {
 		[controls.subscribeTranscript, controls.getTranscript],
 	);
 	const agent = agents[projectId ?? ''];
+	const setup = runtimeSetup(runtime, info);
 	const outcome =
 		opened?.ok && opened.value.status !== 'cancelled'
 			? opened.value
@@ -910,9 +912,16 @@ export function App() {
 		});
 		checkRuntime();
 	}, [checkRuntime]);
+	const resolvedCli = processState?.runtime?.cliPath;
+	const runtimeFailed = runtime !== null && !runtime.ok;
+	// A project that started proves a runtime exists, so refresh a failed lookup once.
+	useEffect(() => {
+		if (resolvedCli && runtimeFailed) checkRuntime();
+	}, [resolvedCli, runtimeFailed, checkRuntime]);
 	const connect = async () => {
 		setConnecting(true);
 		setOpened(null);
+		projectControls.clearFeedback();
 		try {
 			const result = await window.desktop.connectNanocoder();
 			if (!result.ok || result.value.status !== 'cancelled') setOpened(result);
@@ -1388,8 +1397,6 @@ export function App() {
 		projectControls.pending ||
 		modelControls.pending;
 	const waitingForDecision = transcript.permissions.length > 0;
-	const processFailed =
-		processState !== null && FAILED_STATUSES.includes(processState.status);
 	const reconnect =
 		projectId &&
 		!projectControls.pending &&
@@ -1397,11 +1404,7 @@ export function App() {
 		(!processState || processState.status === 'stopped')
 			? () => projectControls.onOpen(projectId)
 			: undefined;
-	const notReadyReason = processFailed
-		? 'retry this thread before sending'
-		: reconnect
-			? 'Nanocoder is disconnected.'
-			: 'Connecting to Nanocoder…';
+	const notReadyReason = blockedSendReason(processState, setup, !!reconnect);
 	const sendReason =
 		replayReason ??
 		(!accepting
@@ -1732,6 +1735,12 @@ export function App() {
 			diagnosticsMessage={overlayOpen ? '' : review.message}
 			onNew={onNew}
 			newPending={workspace.pending}
+			setup={setup}
+			onSetup={() => openDialog('runtime')}
+			onChooseFolder={() => {
+				void connect();
+			}}
+			folderPending={connecting || projectControls.pending}
 		/>
 	);
 
@@ -1770,6 +1779,8 @@ export function App() {
 			projects: projectControls.projects,
 			activeProjectId: projectId,
 			pending: connecting || projectControls.pending,
+			setup,
+			onSetup: () => openDialog('runtime'),
 			onAdd: () => {
 				overlays.current?.closeIf('projects');
 				projectControls.onAdd();
@@ -2008,9 +2019,11 @@ export function App() {
 					disabledReason:
 						connecting || projectControls.pending
 							? 'another project request or native dialog is pending'
-							: !runtime?.ok
-								? 'Nanocoder runtime is not available'
-								: undefined,
+							: setup?.steps
+								? `${setup.label} first`
+								: !runtime?.ok
+									? 'Nanocoder runtime is not available'
+									: undefined,
 					run: () => {
 						void connect();
 					},
@@ -2044,10 +2057,8 @@ export function App() {
 				}
 				sidebarFooter={
 					<SidebarFooter
-						runtimeError={
-							runtime && !runtime.ok ? runtime.error.message : undefined
-						}
-						onCheckRuntime={checkRuntime}
+						runtimeSetup={setup}
+						onRuntimeSetup={() => openDialog('runtime')}
 						onOpenUsage={opener => openDialog('usage', opener)}
 						onOpenSettings={opener => openDialog('settings', opener)}
 					/>
@@ -2419,7 +2430,12 @@ export function App() {
 				streamTools={
 					<>
 						<TrustFeedback
-							feedback={projectControls.feedback}
+							feedback={
+								projectControls.feedback?.status === 'untrusted' &&
+								processState?.status === 'untrusted'
+									? null
+									: projectControls.feedback
+							}
 							announceReadyOnly={!centredComposer || !readingChat}
 							onDismiss={projectControls.clearFeedback}
 						/>
@@ -2434,6 +2450,7 @@ export function App() {
 								busy={connecting || projectControls.pending}
 								connecting={connecting}
 								runtime={runtime}
+								setup={setup}
 								recoveredFrom={info?.recoveredDatabase}
 								onConnect={() => {
 									void connect();
@@ -2705,11 +2722,12 @@ export function App() {
 						onRemove={() => onRemove(thread.id)}
 					/>
 				)}
-				{outcome?.status === 'untrusted' && (
-					<Card variant="failure" role="alert">
-						<span>not opened. {outcome.message}</span>
-					</Card>
-				)}
+				{outcome?.status === 'untrusted' &&
+					processState?.status !== 'untrusted' && (
+						<Card role="status">
+							<span>not opened. {outcome.message}</span>
+						</Card>
+					)}
 				{opened && !opened.ok && (
 					<Card variant="failure" role="alert">
 						<span>{opened.error.message}</span>

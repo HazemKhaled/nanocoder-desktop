@@ -1,7 +1,7 @@
 import test from 'ava';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {RecoveryTools} from '@/renderer/recovery-tools';
+import {blockedSendReason, RecoveryTools} from '@/renderer/recovery-tools';
 import type {SupervisorState} from '@/shared/ipc';
 
 const failure = 'redacted turn error';
@@ -132,4 +132,126 @@ test('startup shows a single status without a recovery card or actions', t => {
 	t.is(count(html, 'role="status"'), 1);
 	t.false(html.includes('ui-card'));
 	t.false(html.includes('<button'));
+});
+
+const setup = {
+	label: 'set up Nanocoder',
+	reason: 'Nanocoder is not installed or not on PATH',
+	steps: 'source' as const,
+};
+
+function renderState(
+	state: SupervisorState,
+	patch: Partial<Parameters<typeof RecoveryTools>[0]> = {},
+) {
+	return renderToStaticMarkup(
+		createElement(RecoveryTools, {
+			state,
+			onRetry: unused,
+			onDiagnostics() {},
+			diagnosticsBusy: false,
+			diagnosticsMessage: '',
+			onNew() {},
+			onChooseFolder() {},
+			...patch,
+		}),
+	);
+}
+
+test('a declined trust prompt is a neutral not trusted state with its next steps (ACP-20)', t => {
+	const html = renderState({
+		...supervisor('untrusted'),
+		reason: 'Directory ~/tide is not trusted.',
+	});
+	t.regex(html, /<p role="status"[^>]*>.*not trusted<\/p>/);
+	t.true(html.includes('Directory ~/tide is not trusted.'));
+	t.true(html.includes('>review trust again</button>'));
+	t.true(html.includes('>choose another folder</button>'));
+	for (const failure of [
+		'role="alert"',
+		'nc-failure-notice',
+		'✕',
+		'Nanocoder is not ready',
+		'retry Nanocoder',
+		'start a new thread',
+		'review diagnostics',
+	])
+		t.false(html.includes(failure), failure);
+});
+
+test('a project that cannot start without a runtime offers the setup step, not a retry (CHAT-15)', t => {
+	for (const status of ['failed', 'stopped', 'unsupported'] as const) {
+		const html = renderState(supervisor(status), {setup, onSetup() {}});
+		t.regex(html, /<p role="status"[^>]*>.*Nanocoder is not set up<\/p>/);
+		t.true(html.includes(setup.reason));
+		t.true(html.includes('>set up Nanocoder</button>'));
+		for (const failure of [
+			'role="alert"',
+			'retry Nanocoder',
+			'start a new thread',
+			'Nanocoder is not ready',
+		])
+			t.false(html.includes(failure), `${status}: ${failure}`);
+	}
+	t.false(
+		renderState(supervisor('ready'), {setup, onSetup() {}}).includes(
+			'set up Nanocoder',
+		),
+	);
+});
+
+test('a declined folder shows its trust card even while a setup step is pending (ACP-20)', t => {
+	const html = renderState(
+		{...supervisor('untrusted'), reason: 'Directory ~/tide is not trusted.'},
+		{setup, onSetup() {}},
+	);
+	t.true(html.includes('aria-label="project trust"'));
+	t.true(html.includes('>review trust again</button>'));
+	t.false(html.includes('Nanocoder is not set up'));
+});
+
+test('a project that resolved a runtime, or a refusal installing cannot fix, keeps its own recovery', t => {
+	const resolved = {
+		...supervisor('failed'),
+		runtime: {
+			nodePath: '/opt/node/bin/node',
+			nodeVersion: 'v22.1.0',
+			cliPath: '/opt/nanocoder/dist/cli.js',
+			version: '1.32.0',
+			source: 'path' as const,
+		},
+	};
+	const started = renderState(resolved, {setup, onSetup() {}});
+	t.true(started.includes('retry Nanocoder'));
+	t.false(started.includes('Nanocoder is not set up'));
+	const refused = renderState(supervisor('failed'), {
+		setup: {
+			label: 'review runtime',
+			reason: 'The project root is unavailable',
+			steps: null,
+		},
+		onSetup() {},
+	});
+	t.true(refused.includes('retry Nanocoder'));
+	t.false(refused.includes('Nanocoder is not set up'));
+});
+
+test('the composer names the step that unblocks sending (ACP-20, CHAT-15)', t => {
+	t.is(
+		blockedSendReason(supervisor('untrusted'), setup, false),
+		'review folder trust before sending',
+	);
+	t.is(
+		blockedSendReason(supervisor('failed'), setup, false),
+		'set up Nanocoder before sending',
+	);
+	t.is(
+		blockedSendReason(supervisor('failed'), null, false),
+		'retry this thread before sending',
+	);
+	t.is(
+		blockedSendReason(supervisor('stopped'), setup, true),
+		'Nanocoder is disconnected.',
+	);
+	t.is(blockedSendReason(null, null, false), 'Connecting to Nanocoder…');
 });
