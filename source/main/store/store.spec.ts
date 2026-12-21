@@ -624,18 +624,18 @@ test('title metadata refuses cross-project targets and non-allowlisted fields (C
 	t.false(store.threads.getTitleManuallySet(owner.id, saved.id));
 });
 
-test('CHAT-08 current schema independently pins version sixteen, migration ids and the exact metadata tables', async t => {
+test('CHAT-08 current schema independently pins version eighteen, migration ids and the exact metadata tables', async t => {
 	const f = fixture(t);
 	(await f.open()).close();
 	const db = f.driver.open(f.filename);
 	t.teardown(() => db.close());
-	t.is(db.prepare('PRAGMA user_version').get()?.user_version, 16);
+	t.is(db.prepare('PRAGMA user_version').get()?.user_version, 18);
 	t.deepEqual(
 		db
 			.prepare('SELECT version FROM schema_migration ORDER BY version')
 			.all()
 			.map(row => row.version),
-		[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+		[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
 	);
 	t.deepEqual(
 		db
@@ -647,6 +647,7 @@ test('CHAT-08 current schema independently pins version sixteen, migration ids a
 		[
 			'agent_run',
 			'browser_tab',
+			'local_profile',
 			'nanocoder_retention',
 			'project',
 			'schema_migration',
@@ -816,7 +817,7 @@ test('all migrated tables are introspected and have no content-bearing column', 
 	const tables = db
 		.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
 		.all();
-	t.is(tables.length, 13);
+	t.is(tables.length, 14);
 	let columns = 0;
 	for (const table of tables) {
 		const fields = db
@@ -1080,6 +1081,7 @@ test('settings and bounded UI state persist across close and reopen', async t =>
 		terminalAutoStart: true,
 		keyboardBindings: defaultShortcuts,
 		showTokenUsage: false,
+		onboardingCompleted: false,
 	});
 	const settings = store.updateSettings({
 		publicBrowsingEnabled: true,
@@ -2093,7 +2095,7 @@ test('DATA-09 issue 74 upgrades existing settings and persists shortcuts and res
 	);
 	const upgraded = f.driver.open(f.filename);
 	t.teardown(() => upgraded.close());
-	t.is(schemaVersion(upgraded), 16);
+	t.is(schemaVersion(upgraded), 18);
 	t.true(readdirSync(f.root).some(name => name.includes('.backup')));
 	t.throws(() =>
 		upgraded.prepare('INSERT INTO setting VALUES (?, ?)').run('apiKey', '""'),
@@ -2128,9 +2130,65 @@ test('the token usage setting is off by default, upgrades existing settings and 
 	reopened.close();
 	const upgraded = f.driver.open(f.filename);
 	t.teardown(() => upgraded.close());
-	t.is(schemaVersion(upgraded), 16);
+	t.is(schemaVersion(upgraded), 18);
 });
 
+for (const saved of ['project', 'setting', 'profile'] as const) {
+	test(`the first-run flag is set when a version seventeen database already has a ${saved}`, async t => {
+		const f = fixture(t);
+		const previous = f.driver.open(f.filename);
+		try {
+			for (const migration of migrations.slice(0, 17))
+				transaction(previous, () => {
+					previous.exec(migration.sql);
+					previous
+						.prepare('INSERT INTO schema_migration VALUES (?, ?)')
+						.run(migration.version, '2026-12-20T12:00:00.000Z');
+					previous.exec(`PRAGMA user_version = ${migration.version}`);
+				});
+			t.throws(() =>
+				previous
+					.prepare('INSERT INTO setting VALUES (?, ?)')
+					.run('onboardingCompleted', 'true'),
+			);
+			if (saved === 'project')
+				previous
+					.prepare(
+						"INSERT INTO project VALUES (?, ?, ?, 'fixture', 0, 'normal', ?, ?)",
+					)
+					.run(
+						randomUUID(),
+						f.root,
+						f.root,
+						'2026-12-20T12:00:00.000Z',
+						'2026-12-20T12:00:00.000Z',
+					);
+			else if (saved === 'setting')
+				previous
+					.prepare('INSERT INTO setting VALUES (?, ?)')
+					.run('theme', '"light"');
+			else previous.exec("UPDATE local_profile SET name = 'Sam' WHERE id = 1");
+		} finally {
+			previous.close();
+		}
+		const store = await f.open();
+		t.true(store.getSettings().onboardingCompleted);
+		const upgraded = f.driver.open(f.filename);
+		t.teardown(() => upgraded.close());
+		t.is(schemaVersion(upgraded), 18);
+	});
+}
+
+test('the first-run flag starts off on a new database, persists once set and accepts only a boolean', async t => {
+	const f = fixture(t);
+	const store = await f.open();
+	t.false(store.getSettings().onboardingCompleted);
+	t.true(store.updateSettings({onboardingCompleted: true}).onboardingCompleted);
+	store.close();
+	t.true((await f.open()).getSettings().onboardingCompleted);
+	t.true(settingsPatch.safeParse({onboardingCompleted: false}).success);
+	t.false(settingsPatch.safeParse({onboardingCompleted: 'yes'}).success);
+});
 test('DATA-09 issue 74 refuses invalid shortcut maps at IPC and store boundaries', async t => {
 	const f = fixture(t);
 	const store = await f.open();

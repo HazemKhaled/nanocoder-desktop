@@ -3,6 +3,7 @@ import {profileLabel, profileOptions} from '@/renderer/browser-profile-options';
 import {dictionary, dictionaryKey} from '@/renderer/dictation';
 import {Dropdown} from '@/renderer/dropdown';
 import {Icon} from '@/renderer/icons';
+import {ProfileSettings} from '@/renderer/profile-editor';
 import {
 	RuntimeDialogBody,
 	RuntimeDialogFooter,
@@ -101,6 +102,7 @@ function SpeechTerms() {
 }
 
 export type SettingsSection =
+	| 'profile'
 	| 'appearance'
 	| 'browser'
 	| 'sessions'
@@ -143,6 +145,7 @@ export interface SettingsDialogProps {
 }
 
 const SECTIONS: readonly SettingsSection[] = [
+	'profile',
 	'appearance',
 	'browser',
 	'sessions',
@@ -992,6 +995,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
 									name={
 										(
 											{
+												profile: 'profile',
 												appearance: 'sun',
 												browser: 'browser',
 												sessions: 'archive',
@@ -1039,6 +1043,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
 							{props.error}
 						</p>
 					)}
+					{section === 'profile' && <ProfileSettings />}
 					{section === 'appearance' && (
 						<Appearance
 							settings={settings}

@@ -18,6 +18,7 @@ import {
 	quarantineDatabase,
 	reserveBackupPath,
 } from '@/main/store/paths';
+import {profileRepository} from '@/main/store/profile';
 import {repositories} from '@/main/store/repositories';
 import {threadHistoryRepository} from '@/main/store/thread-execution-identities';
 import {
@@ -47,6 +48,7 @@ const defaultSettings: DesktopSettings = {
 	terminalAutoStart: true,
 	keyboardBindings: defaultKeyboardBindings,
 	showTokenUsage: false,
+	onboardingCompleted: false,
 };
 const defaultUiState: UiState = {
 	window: {width: 1020, height: 720, x: null, y: null, maximised: false},
@@ -92,6 +94,7 @@ function createStore(
 		recoveredFrom,
 		threadHistory: threadHistoryRepository(database),
 		agentRuns: agentRunRepository(database),
+		profile: profileRepository(database),
 		retention: {
 			get: () => {
 				const row = database
