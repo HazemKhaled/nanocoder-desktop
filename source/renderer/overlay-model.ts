@@ -424,6 +424,13 @@ export function notifyImported(
 	};
 }
 
+// Settings and its runtime entry are one dialog.
+export function showsSettings(
+	request: OverlayRequest | null | undefined,
+): boolean {
+	return request === 'settings' || request === 'runtime';
+}
+
 export interface OverlayHooks {
 	canClose(request: OverlayRequest): boolean;
 	hide(): void;
@@ -431,23 +438,34 @@ export interface OverlayHooks {
 }
 
 // The open and close rules behind the overlay provider. A refused open or close keeps the current dialog.
+// A dialog opened over the current one goes back to it when it closes.
 export function overlayRules(hooks: OverlayHooks) {
 	let current: OverlayRequest | null = null;
+	let returnTo: OverlayRequest | null = null;
 	const closeNow = () => {
 		const request = current;
 		if (request === null) return;
-		hooks.hide();
-		current = null;
+		if (returnTo === null) {
+			hooks.hide();
+			current = null;
+		} else {
+			current = returnTo;
+			returnTo = null;
+		}
 		hooks.onClosed(request);
 	};
 	return {
 		current: () => current,
-		open(request: OverlayRequest): boolean {
+		returnTo: () => returnTo,
+		// An open made over `over` is refused once that is no longer the open dialog, so a late open never lands on what the user did next.
+		open(request: OverlayRequest, over?: OverlayRequest | null): boolean {
 			const replaced = current;
+			if (over !== undefined && over !== replaced) return false;
 			if (replaced !== null && replaced !== request) {
 				if (!hooks.canClose(replaced)) return false;
 				hooks.onClosed(replaced);
 			}
+			if (replaced !== request) returnTo = over ?? null;
 			current = request;
 			return true;
 		},

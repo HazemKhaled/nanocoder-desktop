@@ -1,7 +1,15 @@
-.overlay-dialog:has(.dialog-shell--settings) {
+.overlay-dialog:has(.dialog-shell--settings:not([hidden] *)) {
 	width: 100vw;
 	max-width: none;
 	max-height: none;
+}
+
+.settings-host {
+	display: contents;
+}
+
+.settings-host[hidden] {
+	display: none;
 }
 
 .settings-back,
@@ -82,6 +90,15 @@
 .settings-tab[aria-selected="true"] {
 	background: var(--colors-primary-soft);
 	color: var(--colors-on-surface);
+}
+
+.settings-unsaved {
+	flex: none;
+	width: 7px;
+	height: 7px;
+	margin-inline-start: auto;
+	border-radius: 50%;
+	background: var(--colors-on-surface);
 }
 
 .settings-tab:focus-visible,
@@ -232,6 +249,14 @@
 
 .settings-shortcuts button[aria-disabled="true"] {
 	cursor: default;
+}
+
+.settings-shortcuts .ui-button[aria-disabled="true"] {
+	color: var(--colors-on-surface-muted);
+}
+
+.settings-shortcuts .ui-button[aria-disabled="true"]:hover {
+	background: var(--components-button-background-color);
 }
 
 .settings-note,

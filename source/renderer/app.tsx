@@ -706,12 +706,23 @@ export function App() {
 		exportSnapshot: request => window.desktop.exportDiagnostics(request),
 	});
 	// The shared overlay keeps the first opener as the return target across replacements.
-	const openDialog = (kind: WorkspaceDialog, opener = focusedElement()) =>
-		overlays.current?.open(kind, opener);
+	const openDialog = (
+		kind: WorkspaceDialog,
+		opener = focusedElement(),
+		over?: OverlayRequest | null,
+	) => overlays.current?.open(kind, opener, over);
+	// Opened from Settings, an inspection goes back to Settings when it closes.
 	const captureDiagnostics = () => {
 		const opener = focusedElement();
+		const over = overlays.current?.current() ?? null;
 		void review.capture().then(captured => {
-			if (captured) openDialog('diagnostics', opener);
+			if (!captured) return;
+			// A capture the user has moved on from is dropped, not opened over what they did next.
+			if (
+				opener?.isConnected === false ||
+				!openDialog('diagnostics', opener, over)
+			)
+				review.close();
 		});
 	};
 	useEffect(() => {
@@ -1804,7 +1815,12 @@ export function App() {
 			diagnosticsBusy: review.busy,
 			diagnosticsMessage: review.message,
 			onCheckAgain: checkRuntime,
-			onCapabilities: () => openDialog('capabilities'),
+			onCapabilities: () =>
+				openDialog(
+					'capabilities',
+					focusedElement(),
+					overlays.current?.current(),
+				),
 			onDiagnostics: captureDiagnostics,
 		},
 		capabilities: {
@@ -1873,10 +1889,11 @@ export function App() {
 			onQuickOpen={onQuickOpen}
 			onStashDraft={onStashDraft}
 			onRegionFocus={onRegionFocus}
-			renderDialog={(request, api) =>
+			renderDialog={(request, api, returnTo) =>
 				typeof request === 'string' ? (
 					<WorkspaceDialogs
 						kind={request}
+						returnTo={returnTo}
 						onClose={api.close}
 						{...workspaceDialogData()}
 					/>

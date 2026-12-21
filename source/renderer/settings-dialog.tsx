@@ -29,7 +29,9 @@ import {
 	ariaKeyboardChord,
 	defaultKeyboardBindings,
 	type KeyboardAction,
+	type KeyboardBindings,
 	keyboardActionLabels,
+	keyboardActions,
 } from '@/shared/keyboard';
 import type {RetentionWarnings} from '@/shared/retention';
 
@@ -150,6 +152,9 @@ const SECTIONS: readonly SettingsSection[] = [
 ];
 
 const THEMES: readonly ThemeChoice[] = ['dark', 'light', 'system'];
+
+// The same window as the thread Undo.
+const SHORTCUT_UNDO_MS = 5000;
 
 // The index a list key moves to, wrapping at both ends; null for any other key.
 function stepIndex(key: string, current: number, count: number): number | null {
@@ -283,50 +288,72 @@ function Appearance({
 	);
 }
 
+// A draft is unsaved until it would save as the stored address.
+function addressUnsaved(draft: string | null, saved: string | null): boolean {
+	if (draft === null) return false;
+	const parsed = validateBrowserDefaultInput(draft);
+	return !parsed.ok || parsed.url !== saved;
+}
+
 function DefaultAddress({
 	settings,
+	draft,
+	onDraft,
 	onUpdateSettings,
-}: Pick<SettingsDialogProps, 'settings' | 'onUpdateSettings'>) {
+}: Pick<SettingsDialogProps, 'settings' | 'onUpdateSettings'> & {
+	draft: string | null;
+	onDraft: React.Dispatch<React.SetStateAction<string | null>>;
+}) {
 	const saved = settings.browserDefaultUrl;
-	const [draft, setDraft] = React.useState(saved ?? '');
+	const value = draft ?? saved ?? '';
+	const unsaved = addressUnsaved(draft, saved);
 	const [invalid, setInvalid] = React.useState<string | null>(null);
 	const noteId = React.useId();
-	React.useEffect(() => {
-		setDraft(saved ?? '');
-		setInvalid(null);
-	}, [saved]);
+	const unsavedId = React.useId();
 	const savedCheck = validateBrowserDefaultInput(saved ?? '');
 	const blocked =
 		savedCheck.ok && savedCheck.isPublic && !settings.publicBrowsingEnabled;
 	return (
 		<section className="settings-group" aria-label="default address">
-			<h4>default address</h4>
+			<div className="settings-section-heading">
+				<h4>default address</h4>
+				{unsaved && (
+					<span className="settings-note" id={unsavedId}>
+						unsaved changes
+					</span>
+				)}
+			</div>
 			<form
 				className="settings-row"
 				noValidate
 				onSubmit={event => {
 					event.preventDefault();
-					const parsed = validateBrowserDefaultInput(draft);
+					const parsed = validateBrowserDefaultInput(value);
 					if (!parsed.ok) {
 						setInvalid(parsed.error);
 						return;
 					}
 					setInvalid(null);
-					void onUpdateSettings({browserDefaultUrl: parsed.url});
+					void Promise.resolve(
+						onUpdateSettings({browserDefaultUrl: parsed.url}),
+					).then(done => {
+						if (done !== false)
+							onDraft(current => (current === draft ? null : current));
+					});
 				}}
 			>
 				<input
 					className="settings-input"
 					type="text"
 					aria-label="default browser address"
-					aria-describedby={noteId}
+					aria-describedby={unsaved ? `${noteId} ${unsavedId}` : noteId}
 					aria-invalid={invalid !== null}
 					placeholder="localhost:5173"
 					spellCheck={false}
 					autoComplete="off"
-					value={draft}
+					value={value}
 					onChange={event => {
-						setDraft(event.target.value);
+						onDraft(event.target.value);
 						setInvalid(null);
 					}}
 				/>
@@ -335,7 +362,7 @@ function DefaultAddress({
 					aria-label="clear default browser address"
 					disabled={saved === null}
 					onClick={() => {
-						setDraft('');
+						onDraft(null);
 						setInvalid(null);
 						void onUpdateSettings({browserDefaultUrl: null});
 					}}
@@ -721,18 +748,41 @@ function Terminal({
 	);
 }
 
+// Held by the dialog, not the section, so the offer and its deadline outlive a section switch.
+function useShortcutUndo() {
+	const [replaced, setReplaced] = React.useState<KeyboardBindings | null>(null);
+	const resetButton = React.useRef<HTMLButtonElement>(null);
+	const undoButton = React.useRef<HTMLButtonElement>(null);
+	React.useEffect(() => {
+		if (!replaced) return;
+		const timer = window.setTimeout(() => {
+			if (document.activeElement === undoButton.current)
+				resetButton.current?.focus();
+			setReplaced(null);
+		}, SHORTCUT_UNDO_MS);
+		return () => window.clearTimeout(timer);
+	}, [replaced]);
+	return {replaced, setReplaced, resetButton, undoButton};
+}
+
 function Shortcuts({
 	settings: {keyboardBindings},
 	mac,
 	saving,
 	onUpdateSettings,
+	undoOffer: {replaced, setReplaced, resetButton, undoButton},
 }: Pick<
 	SettingsDialogProps,
 	'settings' | 'mac' | 'saving' | 'onUpdateSettings'
->) {
+> & {undoOffer: ReturnType<typeof useShortcutUndo>}) {
 	const [active, setActive] = React.useState<KeyboardAction | null>(null);
 	const [message, setMessage] = React.useState('');
 	const instructionsId = React.useId();
+	const defaultsNoteId = `${instructionsId}-defaults`;
+	const atDefaults = keyboardActions.every(
+		action => keyboardBindings[action] === defaultKeyboardBindings[action],
+	);
+	const undo = atDefaults ? replaced : null;
 
 	const endCapture = () => {
 		setActive(null);
@@ -758,7 +808,12 @@ function Shortcuts({
 		if (result.kind === 'save' && !saving) {
 			endCapture();
 			if (result.bindings[action] !== keyboardBindings[action])
-				void onUpdateSettings({keyboardBindings: result.bindings});
+				// A failed save keeps the bindings, so it keeps the Undo offer too.
+				void Promise.resolve(
+					onUpdateSettings({keyboardBindings: result.bindings}),
+				).then(done => {
+					if (done !== false) setReplaced(null);
+				});
 		}
 	};
 
@@ -771,20 +826,62 @@ function Shortcuts({
 						cancels.
 					</p>
 					<Button
-						aria-disabled={saving || undefined}
+						ref={resetButton}
+						aria-disabled={saving || atDefaults || undefined}
+						aria-describedby={atDefaults && !undo ? defaultsNoteId : undefined}
 						onClick={() => {
-							if (saving) return;
+							if (saving || atDefaults) return;
+							const previous = keyboardBindings;
 							endCapture();
-							void onUpdateSettings({
-								keyboardBindings: defaultKeyboardBindings,
+							void Promise.resolve(
+								onUpdateSettings({keyboardBindings: defaultKeyboardBindings}),
+							).then(done => {
+								if (done !== false) setReplaced(previous);
 							});
 						}}
 					>
 						reset shortcuts to defaults
 					</Button>
 				</div>
+				{atDefaults && !undo && (
+					<p id={defaultsNoteId} className="settings-note">
+						shortcuts already match the defaults.
+					</p>
+				)}
 				<div role="alert">
 					{message && <p className="settings-alert">{message}</p>}
+				</div>
+				<div className="settings-row" role="status">
+					{undo && (
+						<>
+							<span className="settings-note">
+								shortcuts reset to defaults.
+							</span>
+							<Button
+								ref={undoButton}
+								aria-label="undo: shortcuts reset to defaults"
+								aria-disabled={saving || undefined}
+								onClick={() => {
+									if (saving) return;
+									void Promise.resolve(
+										onUpdateSettings({keyboardBindings: undo}),
+									).then(done => {
+										if (done === false) return;
+										// The saved bindings can remove Undo first, which leaves focus on the body.
+										const active = document.activeElement;
+										if (
+											active === undoButton.current ||
+											active === document.body
+										)
+											resetButton.current?.focus();
+										setReplaced(null);
+									});
+								}}
+							>
+								undo
+							</Button>
+						</>
+					)}
 				</div>
 			</div>
 			<ShortcutsList
@@ -831,9 +928,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
 	const [section, setSection] = React.useState<SettingsSection>(
 		props.initialSection ?? 'appearance',
 	);
+	// Kept here, not in the browser section, so switching sections keeps an unsaved address.
+	const [addressDraft, setAddressDraft] = React.useState<string | null>(null);
+	const shortcutUndo = useShortcutUndo();
+	const browserUnsaved = addressUnsaved(
+		addressDraft,
+		settings.browserDefaultUrl,
+	);
 	const id = React.useId();
 	const tabId = (name: SettingsSection) => `${id}-tab-${name}`;
 	const panelId = `${id}-panel`;
+	const unsavedId = `${id}-unsaved`;
 	const layout = useShellLayout();
 	return (
 		<ShellFrame
@@ -870,6 +975,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
 								title={name}
 								aria-selected={section === name}
 								aria-controls={panelId}
+								aria-describedby={
+									name === 'browser' && browserUnsaved ? unsavedId : undefined
+								}
 								tabIndex={section === name ? 0 : -1}
 								onClick={() => setSection(name)}
 								onKeyDown={event => {
@@ -895,6 +1003,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
 									}
 								/>
 								<span>{name}</span>
+								{name === 'browser' && browserUnsaved && (
+									<span
+										className="settings-unsaved"
+										id={unsavedId}
+										title="unsaved changes"
+									>
+										<span className="overlay-sr-only">unsaved changes</span>
+									</span>
+								)}
 							</button>
 						))}
 					</div>
@@ -940,6 +1057,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
 							)}
 							<DefaultAddress
 								settings={settings}
+								draft={addressDraft}
+								onDraft={setAddressDraft}
 								onUpdateSettings={onUpdateSettings}
 							/>
 							<PublicSites
@@ -970,6 +1089,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
 							mac={props.mac}
 							saving={props.saving}
 							onUpdateSettings={onUpdateSettings}
+							undoOffer={shortcutUndo}
 						/>
 					)}
 				</div>
