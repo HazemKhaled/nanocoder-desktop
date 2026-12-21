@@ -272,6 +272,77 @@ test('appearance persists body and code choices independently', async () => {
 	await page.keyboard.press('Escape');
 });
 
+test('appearance names the default body font after the font it renders (#207)', async () => {
+	const {dialog} = await openSettingsFromFooter();
+	const body = dialog.getByRole('combobox', {name: 'Body font'});
+	await choose(body, 'SF Pro');
+	await expectValue(body, 'SF Pro');
+	const mac = process.platform === 'darwin';
+	await expect(body).toHaveText(
+		mac ? 'platform default · SF Pro' : 'platform default · Inter',
+	);
+	// macOS reports its system font under a private name, so only the bundled fallback is checked.
+	if (!mac) {
+		const session = await page.context().newCDPSession(page);
+		try {
+			await session.send('DOM.enable');
+			await session.send('CSS.enable');
+			const sampleFonts = async () => {
+				const {root} = await session.send('DOM.getDocument');
+				const {nodeId} = await session.send('DOM.querySelector', {
+					nodeId: root.nodeId,
+					selector: '.font-choice .font-sample',
+				});
+				const {fonts} = await session.send('CSS.getPlatformFontsForNode', {
+					nodeId,
+				});
+				return fonts.map(font => font.familyName);
+			};
+			await expect.poll(sampleFonts).toEqual(['Inter']);
+		} finally {
+			await session.detach();
+		}
+	}
+	await page.keyboard.press('Escape');
+});
+
+test('the body font list stays inside a narrow window after choosing Inter (#207)', async () => {
+	const viewportWidth = () => page.evaluate(() => window.innerWidth);
+	const size = await app.evaluate(({BrowserWindow}) => {
+		const [window] = BrowserWindow.getAllWindows();
+		const [width, height] = window.getContentSize();
+		window.setContentSize(840, height);
+		return {width, height};
+	});
+	try {
+		await expect.poll(viewportWidth).toBe(840);
+		const {dialog} = await openSettingsFromFooter();
+		const body = dialog.getByRole('combobox', {name: 'Body font'});
+		await choose(body, 'Inter');
+		await expectValue(body, 'Inter');
+		await body.click();
+		const list = body.locator('xpath=..').getByRole('listbox');
+		const option = list.getByRole('option', {name: /^platform default · /});
+		await expect(option).toBeVisible();
+		const box = await list.boundingBox();
+		expect(box).not.toBeNull();
+		expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(840);
+		expect(
+			await option.evaluate(
+				element => element.scrollWidth <= element.clientWidth,
+			),
+		).toBe(true);
+		await page.keyboard.press('Escape');
+		await choose(body, 'SF Pro');
+		await page.keyboard.press('Escape');
+	} finally {
+		await app.evaluate(({BrowserWindow}, {width, height}) => {
+			BrowserWindow.getAllWindows()[0].setContentSize(width, height);
+		}, size);
+		await expect.poll(viewportWidth).toBe(size.width);
+	}
+});
+
 test('appearance supports dark, light and live system theme in sync with the palette', async () => {
 	await page.emulateMedia({colorScheme: 'dark'});
 	const {dialog} = await openSettingsFromFooter();
