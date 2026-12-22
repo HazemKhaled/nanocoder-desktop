@@ -33,6 +33,48 @@ const launch = (firstRun = false) =>
 		{firstRun},
 	);
 
+test('the workspace reopens in the same hidden window with working IPC after renderer loss', async () => {
+	test.skip(process.env.NANOCODER_E2E_VISIBLE === '1', 'Hidden launch only');
+	const app = await launch();
+	try {
+		const page = await app.firstWindow();
+		await expect(page.getByRole('heading', {level: 1})).toHaveText(
+			'Nanocoder Desktop',
+		);
+		const result = await app.evaluate(async ({BrowserWindow}) => {
+			const [window] = BrowserWindow.getAllWindows();
+			const contents = window.webContents;
+			const url = contents.getURL();
+			const processId = contents.getOSProcessId();
+			if (
+				!Number.isInteger(processId) ||
+				processId <= 1 ||
+				processId === process.pid
+			)
+				throw new Error('Missing isolated renderer process');
+			await new Promise<void>(resolve => {
+				contents.once('render-process-gone', () => {
+					contents.once('did-finish-load', resolve);
+				});
+				// Exercise renderer loss without depending on the Unix crash handler.
+				if (process.platform === 'win32') contents.forcefullyCrashRenderer();
+				else process.kill(processId, 'SIGKILL');
+			});
+			return {
+				reloaded:
+					contents.getOSProcessId() !== processId && contents.getURL() === url,
+				hidden: !window.isVisible(),
+				ready: await contents.executeJavaScript(
+					'window.desktop.getAppInfo().then(result => result.ok)',
+				),
+			};
+		});
+		expect(result).toEqual({reloaded: true, hidden: true, ready: true});
+	} finally {
+		await app.close();
+	}
+});
+
 test('a second instance exits and respects the profile owner window presentation policy', async () => {
 	const app = await launch();
 	let second: ChildProcess | undefined;
