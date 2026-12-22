@@ -1,9 +1,16 @@
 import test from 'ava';
 import {
+	isArrivingStandalone,
+	isScopeReady,
+	readNanocoderRuntime,
 	readRecentProjects,
+	resolveActiveProject,
 	restoredProject,
+	shouldConfirmProjectSwitch,
 	subscribeProjectRefresh,
+	supportsStandaloneAutoArrival,
 } from '@/renderer/project-refresh';
+import {runtimeSetup} from '@/renderer/runtime-setup';
 import type {DesktopApi} from '@/shared/desktop-api';
 import type {IpcResult, ProjectEvent, ProjectInfo, UiState} from '@/shared/ipc';
 
@@ -17,6 +24,7 @@ const project: ProjectInfo = {
 	availability: 'available',
 	createdAt: '',
 	lastOpenedAt: '',
+	scope: 'project',
 };
 const ui = (activeProjectId: string | null): UiState => ({
 	window: {width: 1240, height: 900, x: null, y: null, maximised: false},
@@ -48,25 +56,44 @@ function reader() {
 	const state = {
 		projects: [] as ProjectInfo[],
 		activeProjectId: null as string | null,
+		standalone: null as ProjectInfo | null,
 		errors: [] as string[],
 	};
+	const loads: unknown[][] = [];
 	return {
 		state,
+		loads,
 		unmount: () => {
 			mounted = false;
 		},
-		refresh: (desktop: Pick<DesktopApi, 'listProjects' | 'getUiState'>) => {
+		refresh: (
+			desktop: Pick<DesktopApi, 'listProjects' | 'getUiState'> &
+				Partial<Pick<DesktopApi, 'getStandaloneProject'>>,
+		) => {
 			const request = ++sequence;
-			return readRecentProjects(desktop, {
-				current: () => mounted && request === sequence,
-				projects: value => {
-					state.projects = value;
+			return readRecentProjects(
+				{
+					getStandaloneProject: async () => ({
+						ok: false,
+						error: {code: 'UNAVAILABLE', message: 'unset', retryable: false},
+					}),
+					...desktop,
 				},
-				activeProject: value => {
-					state.activeProjectId = value;
+				{
+					current: () => mounted && request === sequence,
+					projects: value => {
+						state.projects = value;
+					},
+					activeProject: value => {
+						state.activeProjectId = value;
+					},
+					standalone: value => {
+						state.standalone = value;
+					},
+					failed: message => state.errors.push(message),
+					loaded: (...args) => loads.push(args),
 				},
-				failed: message => state.errors.push(message),
-			});
+			);
 		},
 	};
 }
@@ -223,5 +250,434 @@ test('the saved active project is reopened at start-up only while it is trusted 
 	t.is(
 		restoredProject([trusted], '22222222-2222-4222-8222-222222222222'),
 		null,
+	);
+});
+
+const standalone: ProjectInfo = {
+	...project,
+	id: '33333333-3333-4333-8333-333333333333',
+	canonicalRoot: '/data/standalone',
+	sessionCwd: '/data/standalone',
+	displayName: 'Standalone',
+	trusted: true,
+	scope: 'standalone',
+};
+
+test('DEC-62 a refresh reports the standalone project the list leaves out, and a refused read keeps the last one quietly', async t => {
+	const {state, refresh, loads} = reader();
+	await refresh({
+		listProjects: async () => ({ok: true, value: [project]}),
+		getUiState: async () => ({ok: true, value: ui(standalone.id)}),
+		getStandaloneProject: async () => ({ok: true, value: standalone}),
+	});
+	t.deepEqual(state.projects, [project]);
+	t.deepEqual(state.standalone, standalone);
+	t.is(state.activeProjectId, standalone.id);
+	t.deepEqual(loads, [[[project], standalone.id, standalone]]);
+	await refresh({
+		listProjects: async () => ({ok: true, value: [project]}),
+		getUiState: async () => ({ok: true, value: ui(project.id)}),
+		getStandaloneProject: async () => ({
+			ok: false,
+			error: {code: 'UNAVAILABLE', message: 'no folder', retryable: false},
+		}),
+	});
+	t.deepEqual(state.standalone, standalone);
+	t.deepEqual(state.errors, []);
+	t.deepEqual(loads[1], [[project], project.id, null]);
+});
+
+test('DEC-62 the saved standalone scope is reopened at start-up under the same trust and availability rule', t => {
+	t.is(restoredProject([project], standalone.id, standalone), standalone.id);
+	t.is(
+		restoredProject([project], standalone.id, {...standalone, trusted: false}),
+		null,
+	);
+	t.is(
+		restoredProject([project], standalone.id, {
+			...standalone,
+			availability: 'changed',
+		}),
+		null,
+	);
+	t.is(restoredProject([project], standalone.id, null), null);
+	t.is(restoredProject([project], standalone.id), null);
+});
+
+test('DEC-62 ACP-20 standalone automatic arrival requires Nanocoder 1.32.0 or later', t => {
+	t.true(supportsStandaloneAutoArrival('1.32.0'));
+	t.true(supportsStandaloneAutoArrival('1.32.1'));
+	t.true(supportsStandaloneAutoArrival('2.0.0'));
+	t.true(supportsStandaloneAutoArrival('9.9.9'));
+	t.true(supportsStandaloneAutoArrival('1.32.0+build.1'));
+	t.false(supportsStandaloneAutoArrival('1.31.0'));
+	t.false(supportsStandaloneAutoArrival('1.31.9'));
+	t.false(supportsStandaloneAutoArrival('1.30.0'));
+	t.false(supportsStandaloneAutoArrival('1.32.0-beta.1'));
+	t.false(supportsStandaloneAutoArrival('invalid'));
+	t.false(supportsStandaloneAutoArrival('99999999999999999.0.0'));
+	t.false(supportsStandaloneAutoArrival(null));
+});
+
+test('DEC-62 active scope resolution fails closed when an activeProjectId is unresolved', t => {
+	const resolvedStandalone = resolveActiveProject(
+		standalone.id,
+		[project],
+		standalone,
+	);
+	t.is(resolvedStandalone.currentProject, standalone);
+	t.true(resolvedStandalone.isStandalone);
+	t.is(resolvedStandalone.folderProject, undefined);
+	t.is(resolvedStandalone.folderProjectId, null);
+
+	const resolvedFolder = resolveActiveProject(
+		project.id,
+		[project],
+		standalone,
+	);
+	t.is(resolvedFolder.currentProject, project);
+	t.false(resolvedFolder.isStandalone);
+	t.is(resolvedFolder.folderProject, project);
+	t.is(resolvedFolder.folderProjectId, project.id);
+
+	// If getStandaloneProject fails while ui_state points at standalone, never treat it as a folder project.
+	const unresolved = resolveActiveProject(standalone.id, [project], null);
+	t.is(unresolved.currentProject, undefined);
+	t.false(unresolved.isStandalone);
+	t.is(unresolved.folderProject, undefined);
+	t.is(unresolved.folderProjectId, null);
+});
+
+test('DEC-62 standalone arrival suppresses welcome only while startup or launch is in flight, never after refused restoration', t => {
+	const base = {
+		infoLoaded: true,
+		infoAvailable: true,
+		recoveredDatabase: false,
+		runtimeLoaded: true,
+		autoArrivalSupported: true,
+		projectsLoaded: true,
+		projectsLoadFailed: false,
+		projectCount: 0,
+		standaloneAvailable: true,
+		autoArrived: false,
+		projectPending: false,
+		projectId: null as string | null,
+		isStandalone: false,
+		hasThread: false,
+		hasWorkspaceError: false,
+		processStatus: null as
+			| 'stopped'
+			| 'starting'
+			| 'ready'
+			| 'stopping'
+			| 'failed'
+			| 'untrusted'
+			| 'unsupported'
+			| null,
+	};
+
+	t.true(isArrivingStandalone({...base, infoLoaded: false}));
+	t.false(isArrivingStandalone({...base, infoAvailable: false}));
+	t.true(isArrivingStandalone({...base, runtimeLoaded: false}));
+	t.true(isArrivingStandalone({...base, projectsLoaded: false}));
+	t.false(
+		isArrivingStandalone({
+			...base,
+			projectsLoaded: false,
+			projectsLoadFailed: true,
+			standaloneAvailable: false,
+		}),
+	);
+	t.true(isArrivingStandalone(base));
+	t.true(
+		isArrivingStandalone({...base, autoArrived: true, projectPending: true}),
+	);
+	t.false(isArrivingStandalone({...base, autoArrived: true}));
+	t.false(isArrivingStandalone({...base, autoArrivalSupported: false}));
+	t.false(isArrivingStandalone({...base, recoveredDatabase: true}));
+
+	// Refused standalone restoration leaves projectId set with no active launch or process.
+	t.false(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectId: standalone.id,
+			isStandalone: true,
+			processStatus: null,
+		}),
+	);
+	t.false(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectId: standalone.id,
+			isStandalone: true,
+			processStatus: 'untrusted',
+		}),
+	);
+	t.false(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectId: standalone.id,
+			isStandalone: true,
+			processStatus: 'failed',
+		}),
+	);
+
+	// Active restoration or starting/ready launch before the first thread arrives keeps welcome hidden.
+	t.true(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectPending: true,
+			projectId: standalone.id,
+			isStandalone: true,
+		}),
+	);
+	t.true(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectId: standalone.id,
+			isStandalone: true,
+			processStatus: 'starting',
+		}),
+	);
+	t.true(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectId: standalone.id,
+			isStandalone: true,
+			processStatus: 'ready',
+		}),
+	);
+	t.false(
+		isArrivingStandalone({
+			...base,
+			autoArrived: true,
+			projectId: standalone.id,
+			isStandalone: true,
+			processStatus: 'ready',
+			hasThread: true,
+		}),
+	);
+
+	// Even when getStandaloneProject succeeded, a getUiState failure must not suppress Welcome.
+	t.false(
+		isArrivingStandalone({
+			...base,
+			projectsLoaded: false,
+			projectsLoadFailed: true,
+			standaloneAvailable: true,
+		}),
+	);
+});
+
+test('DEC-62 a refused getUiState read reports failure and does not mark hydration loaded', async t => {
+	const {state, refresh, loads} = reader();
+	await refresh({
+		listProjects: async () => ({ok: true, value: []}),
+		getUiState: async () => ({
+			ok: false,
+			error: {
+				code: 'UNAVAILABLE',
+				message: 'ui state unavailable',
+				retryable: false,
+			},
+		}),
+		getStandaloneProject: async () => ({ok: true, value: standalone}),
+	});
+	t.deepEqual(state.projects, []);
+	t.deepEqual(state.standalone, standalone);
+	t.deepEqual(state.errors, ['ui state unavailable']);
+	t.deepEqual(loads, []);
+});
+
+test('DEC-62 model discovery waits for confirmed trust and completed project opening', t => {
+	t.true(
+		isScopeReady({
+			processStatus: 'ready',
+			project: standalone,
+			connecting: false,
+			projectPending: false,
+		}),
+	);
+	t.false(
+		isScopeReady({
+			processStatus: 'ready',
+			project: {...standalone, trusted: false},
+			connecting: false,
+			projectPending: false,
+		}),
+	);
+	t.false(
+		isScopeReady({
+			processStatus: 'ready',
+			project: standalone,
+			connecting: false,
+			projectPending: true,
+		}),
+	);
+	t.false(
+		isScopeReady({
+			processStatus: 'ready',
+			project: {...standalone, availability: 'changed'},
+			connecting: false,
+			projectPending: false,
+		}),
+	);
+	t.false(
+		isScopeReady({
+			processStatus: 'ready',
+			project: standalone,
+			connecting: true,
+			projectPending: false,
+		}),
+	);
+	t.false(
+		isScopeReady({
+			processStatus: 'starting',
+			project: standalone,
+			connecting: false,
+			projectPending: false,
+		}),
+	);
+	t.false(
+		isScopeReady({
+			processStatus: 'ready',
+			project: undefined,
+			connecting: false,
+			projectPending: false,
+		}),
+	);
+});
+
+test('a rejected runtime lookup becomes a retryable failure until a later check succeeds', async t => {
+	let calls = 0;
+	const desktop = {
+		getNanocoderRuntime: async () => {
+			calls++;
+			if (calls === 1) throw new Error('ipc channel unavailable');
+			return {
+				ok: true as const,
+				value: {
+					nodePath: '/opt/node/bin/node',
+					nodeVersion: 'v22.1.0',
+					cliPath: '/opt/nanocoder/dist/cli.js',
+					version: '1.32.0',
+					source: 'path' as const,
+				},
+			};
+		},
+	};
+	const failed = await readNanocoderRuntime(desktop);
+	t.deepEqual(failed, {
+		ok: false,
+		error: {
+			code: 'UNAVAILABLE',
+			message: 'Nanocoder runtime details could not be checked',
+			retryable: true,
+		},
+	});
+	t.deepEqual(runtimeSetup(failed, {isPackaged: false}), {
+		label: 'review runtime',
+		reason: 'Nanocoder runtime details could not be checked',
+		steps: null,
+	});
+	const recovered = await readNanocoderRuntime(desktop);
+	t.true(recovered.ok);
+	if (recovered.ok) t.is(recovered.value.version, '1.32.0');
+});
+
+test('FILE-13 reopening the active project asks to confirm unsaved work whenever it is not already ready', t => {
+	const trustedProject: ProjectInfo = {...project, trusted: true};
+	const otherId = '33333333-3333-4333-8333-333333333333';
+
+	// Already-ready active project re-activation is a no-op in main, so no discard prompt.
+	t.false(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: trustedProject.id,
+			relocate: false,
+			activeProject: trustedProject,
+			processStatus: 'ready',
+			connecting: false,
+		}),
+	);
+
+	// Reopening the active project after an ACP stop/failure or while untrusted/connecting must confirm.
+	t.true(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: trustedProject.id,
+			relocate: false,
+			activeProject: trustedProject,
+			processStatus: 'failed',
+			connecting: false,
+		}),
+	);
+	t.true(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: trustedProject.id,
+			relocate: false,
+			activeProject: trustedProject,
+			processStatus: 'stopped',
+			connecting: false,
+		}),
+	);
+	t.true(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: trustedProject.id,
+			relocate: false,
+			activeProject: {...trustedProject, trusted: false},
+			processStatus: 'ready',
+			connecting: false,
+		}),
+	);
+	t.true(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: trustedProject.id,
+			relocate: false,
+			activeProject: trustedProject,
+			processStatus: 'ready',
+			connecting: true,
+		}),
+	);
+
+	// Switching to another project or relocating the active project always confirms; relocating another project does not.
+	t.true(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: otherId,
+			relocate: false,
+			activeProject: trustedProject,
+			processStatus: 'ready',
+			connecting: false,
+		}),
+	);
+	t.true(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: trustedProject.id,
+			relocate: true,
+			activeProject: trustedProject,
+			processStatus: 'ready',
+			connecting: false,
+		}),
+	);
+	t.false(
+		shouldConfirmProjectSwitch({
+			activeProjectId: trustedProject.id,
+			targetProjectId: otherId,
+			relocate: true,
+			activeProject: trustedProject,
+			processStatus: 'ready',
+			connecting: false,
+		}),
 	);
 });

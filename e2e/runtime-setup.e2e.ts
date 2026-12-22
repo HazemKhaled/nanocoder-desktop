@@ -16,6 +16,7 @@ import {
 } from '@playwright/test';
 import {childEnv} from '@/main/nanocoder/launch';
 import {electron} from './qa/electron';
+import {openProjectFolderButton} from './qa/open-folder';
 import {runtimePanel} from './qa/runtime-settings';
 
 const work = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'nd-e2e-')));
@@ -27,7 +28,7 @@ let page: Page;
 // No runtime override and an empty PATH, so a development build finds no Nanocoder.
 function withoutRuntime(): Record<string, string> {
 	const emptyPath = path.join(work, 'empty-path');
-	mkdirSync(emptyPath);
+	mkdirSync(emptyPath, {recursive: true});
 	return {
 		...Object.fromEntries(
 			Object.entries(childEnv(process.env)).filter(
@@ -125,9 +126,76 @@ test('a missing runtime offers its setup step on every project entry point, and 
 	).toHaveCount(0);
 	await page.keyboard.press('Escape');
 	await expect(panel).toBeHidden();
-	await expect(
-		welcome.getByRole('button', {name: 'open a project folder'}),
-	).toBeEnabled();
+	await expect(openProjectFolderButton(page)).toBeEnabled();
 	await expect(setup).toHaveCount(0);
 	await expect(rail.getByRole('alert')).toHaveCount(0);
+});
+
+test('a rejected runtime lookup shows a recoverable error on welcome and recovers via check again', async () => {
+	const retryWork = realpathSync.native(
+		mkdtempSync(path.join(tmpdir(), 'nd-e2e-')),
+	);
+	const retryApp = await electron.launch({
+		args: ['.', `--user-data-dir=${path.join(retryWork, 'profile')}`],
+		env: withoutRuntime(),
+	});
+	try {
+		const retryPage = await retryApp.firstWindow();
+		await expect(
+			retryPage
+				.getByRole('region', {name: 'get started'})
+				.getByRole('button', {name: 'set up Nanocoder', exact: true}),
+		).toBeVisible();
+		await retryApp.evaluate(
+			({ipcMain}, {cli, node, nodeVersion}) => {
+				let calls = 0;
+				ipcMain.removeHandler('nanocoder:get-runtime');
+				ipcMain.handle('nanocoder:get-runtime', async () => {
+					calls++;
+					if (calls === 1) throw new Error('transient runtime lookup error');
+					return {
+						ok: true,
+						value: {
+							cliPath: cli,
+							nodePath: node,
+							nodeVersion,
+							version: '9.9.9',
+							source: 'override',
+						},
+					};
+				});
+			},
+			{cli: fakeCli, node: process.execPath, nodeVersion: process.version},
+		);
+		await retryPage.reload();
+
+		const welcome = retryPage.getByRole('region', {
+			name: 'get started',
+			exact: true,
+		});
+		const review = welcome.getByRole('button', {
+			name: 'review runtime',
+			exact: true,
+		});
+		await expect(review).toBeVisible();
+		await expect(welcome).toContainText(
+			'Nanocoder runtime details could not be checked',
+		);
+		await review.click();
+
+		const panel = runtimePanel(retryPage);
+		await expect(panel).toBeVisible();
+		await expect(panel.getByRole('alert')).toContainText(
+			'Nanocoder runtime details could not be checked',
+		);
+		await panel.getByRole('button', {name: 'check again', exact: true}).click();
+		await expect(panel).toContainText('9.9.9');
+		await expect(panel.getByRole('alert')).toHaveCount(0);
+		await retryPage.keyboard.press('Escape');
+		await expect(panel).toBeHidden();
+		await expect(openProjectFolderButton(retryPage)).toBeEnabled();
+	} finally {
+		await retryApp.close();
+		rmSync(retryWork, {recursive: true, force: true});
+	}
 });

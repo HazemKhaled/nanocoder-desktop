@@ -69,10 +69,13 @@ test('header shows the thread identity, and the thread actions button only when 
 		createElement(AppShell, {
 			title: 'Nanocoder',
 			threadTitle: 'fixture thread',
+			threadScope: 'standalone',
 			onOpenThreadMenu() {},
 			children: null,
 		}),
 	);
+	t.true(wired.includes('shell-breadcrumb'));
+	t.true(wired.includes('· standalone'));
 	t.true(wired.includes('aria-label="thread actions"'));
 	t.true(wired.includes('aria-haspopup="dialog"'));
 	const welcome = renderToStaticMarkup(
@@ -131,6 +134,26 @@ test('the workbench preserves plain children with an explicit return action', t 
 	t.true(html.includes('data-focus-region="workbench"'));
 	t.regex(html, /aria-label="(close panel|back to chat)"/);
 	t.true(html.includes('panel fixture'));
+});
+
+test('a pending project switch keeps the workbench mounted but inert', t => {
+	const html = renderToStaticMarkup(
+		createElement(AppShell, {
+			title: 'Nanocoder',
+			statusBadges: null,
+			children: 'chat fixture',
+			workbench: {
+				title: 'files and review',
+				children: 'editor fixture',
+				onClose() {},
+				inert: true,
+			},
+		}),
+	);
+	t.true(html.includes('id="workspace-workbench"'));
+	t.true(html.includes('editor fixture'));
+	t.true(html.includes('inert=""'));
+	t.true(html.includes('aria-busy="true"'));
 });
 
 test('an expanded workbench covers the chat at any width and uses the shared collapse control', t => {
@@ -316,4 +339,31 @@ test('sidebar toggle renders inside the visible header in normal and expanded vi
 		/<header class="shell-workbench-header">[\s\S]*class="shell-rail-toggle"[^>]*aria-label="hide sidebar"[\s\S]*<\/header>/,
 	);
 	t.is(expanded.split('class="shell-rail-toggle"').length - 1, 1);
+});
+
+test('a stage renders after the composer footer and receives that footer to keep the backdrop quiet behind it', t => {
+	let received: unknown;
+	const html = renderToStaticMarkup(
+		createElement(AppShell, {
+			title: 'Nanocoder',
+			composerPlacement: 'centred',
+			composer: createElement('form', null, 'composer fixture'),
+			stage: footer => {
+				received = footer;
+				return createElement('p', null, 'stage fixture');
+			},
+			children: null,
+		}),
+	);
+	t.true(html.includes('data-stage=""'));
+	t.regex(
+		html,
+		/class="shell-conversation-footer">.*composer fixture.*<\/div><div class="shell-stage"><p>stage fixture<\/p><\/div><\/main>/,
+	);
+	t.deepEqual(Object.keys(received as object), ['current']);
+	const plain = renderToStaticMarkup(
+		createElement(AppShell, {title: 'Nanocoder', children: null}),
+	);
+	t.false(plain.includes('data-stage'));
+	t.false(plain.includes('shell-stage'));
 });

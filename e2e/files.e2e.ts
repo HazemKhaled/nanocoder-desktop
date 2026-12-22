@@ -23,6 +23,7 @@ import type {DesktopApi} from '@/shared/desktop-api';
 import {choose} from './qa/dropdown';
 import {electron} from './qa/electron';
 import {qaEnvironment} from './qa/environment';
+import {openProjectFolder, openProjectFolderButton} from './qa/open-folder';
 import {visibleTextContrast} from './qa/ui-contrast';
 import {openWorkbenchTab, workbenchToggle} from './qa/workbench';
 
@@ -127,12 +128,7 @@ async function start(
 			state.revealed.push(file);
 		};
 	}, project);
-	await page
-		.getByRole('button', {name: 'open a project folder', exact: true})
-		.click();
-	await expect(
-		page.getByRole('textbox', {name: 'message', exact: true}),
-	).toBeEnabled();
+	await openProjectFolder(page, project);
 }
 
 test.afterEach(async () => {
@@ -403,6 +399,375 @@ test('FILE-04 FILE-13 a preview stays beside chat and retains edits across full 
 	await expect(page.getByRole('button', {name: 'save file'})).toHaveCount(0);
 	await page.getByRole('button', {name: 'close preview'}).click();
 	await expect(preview).toHaveCount(0);
+});
+
+test('FILE-13 cancelling a folder picker or declining relocation or workspace switch preserves unsaved file edits', async () => {
+	await start();
+	await openFiles();
+	await item('README.md').click();
+	const preview = page.getByRole('region', {name: 'preview of README.md'});
+	const editor = preview.locator('.cm-content');
+	await editor.press('End');
+	await page.keyboard.type('unsaved guard edit');
+	await expect(page.getByRole('button', {name: 'save file'})).toBeVisible();
+
+	await app.evaluate(({dialog}) => {
+		dialog.showOpenDialog = (async () => ({
+			canceled: true,
+			filePaths: [],
+		})) as typeof dialog.showOpenDialog;
+	});
+	await openProjectFolderButton(page).click();
+	await expect(preview).toBeVisible();
+	await expect(editor).toContainText('unsaved guard edit');
+	await expect(page.getByRole('button', {name: 'save file'})).toBeVisible();
+
+	await page.evaluate(() => {
+		const state = window as unknown as {
+			confirmPrompts: string[];
+			confirmAnswer: boolean;
+		};
+		state.confirmPrompts = [];
+		state.confirmAnswer = false;
+		window.confirm = (message?: string) => {
+			state.confirmPrompts.push(String(message ?? ''));
+			return state.confirmAnswer;
+		};
+	});
+	const prompts = () =>
+		page.evaluate(
+			() => (window as unknown as {confirmPrompts: string[]}).confirmPrompts,
+		);
+
+	// Declining active-project relocation must stop before changing the project root or resetting trust.
+	const moved = path.join(work, 'moved-project');
+	mkdirSync(moved);
+	await app.evaluate(({dialog}, folder) => {
+		const state = globalThis as unknown as {openDialogCalls: number};
+		state.openDialogCalls = 0;
+		dialog.showOpenDialog = (async () => {
+			state.openDialogCalls++;
+			return {canceled: false, filePaths: [folder]};
+		}) as typeof dialog.showOpenDialog;
+	}, moved);
+	await page
+		.getByRole('button', {name: 'command palette', exact: true})
+		.click();
+	await page
+		.getByRole('combobox', {name: 'find a thread or action', exact: true})
+		.fill('locate project project');
+	await page
+		.getByRole('option', {name: /locate project project/})
+		.first()
+		.click();
+	await expect.poll(async () => (await prompts()).length).toBe(1);
+	expect((await prompts())[0]).toContain('README.md');
+	expect(
+		await app.evaluate(
+			() =>
+				(globalThis as unknown as {openDialogCalls: number}).openDialogCalls,
+		),
+	).toBe(0);
+	const projectsAfterRefusal = await page.evaluate(async () => {
+		const {desktop} = window as unknown as {desktop: DesktopApi};
+		return desktop.listProjects({});
+	});
+	expect(projectsAfterRefusal).toMatchObject({
+		ok: true,
+		value: [{canonicalRoot: project, trusted: true}],
+	});
+	await expect(preview).toBeVisible();
+	await expect(editor).toContainText('unsaved guard edit');
+
+	const scope = page.getByRole('combobox', {
+		name: 'Workspace for this thread',
+		exact: true,
+	});
+	await choose(scope, {label: 'Standalone'});
+	await expect.poll(async () => (await prompts()).length).toBe(2);
+	expect((await prompts())[1]).toContain('README.md');
+	await expect(preview).toBeVisible();
+	await expect(editor).toContainText('unsaved guard edit');
+	await expect(page.locator('.shell-breadcrumb')).toHaveCount(0);
+
+	await page.evaluate(() => {
+		(window as unknown as {confirmAnswer: boolean}).confirmAnswer = true;
+	});
+	await choose(scope, {label: 'Standalone'});
+	await expect.poll(async () => (await prompts()).length).toBe(3);
+	await expect(page.locator('.shell-breadcrumb')).toHaveText('· standalone');
+});
+
+test('FILE-13 unsent side-chat drafts ask before switching workspaces or relocating the active project', async () => {
+	await start();
+	await workbenchToggle(page).click();
+	await page.locator('.launch-actions').getByText('Side chat').click();
+	const sideInput = page
+		.locator('.side-chat')
+		.getByRole('textbox', {name: 'Side chat message'});
+	await sideInput.fill('unsent side draft');
+
+	await page.evaluate(() => {
+		const state = window as unknown as {
+			confirmPrompts: string[];
+			confirmAnswer: boolean;
+		};
+		state.confirmPrompts = [];
+		state.confirmAnswer = false;
+		window.confirm = (message?: string) => {
+			state.confirmPrompts.push(String(message ?? ''));
+			return state.confirmAnswer;
+		};
+	});
+	const prompts = () =>
+		page.evaluate(
+			() => (window as unknown as {confirmPrompts: string[]}).confirmPrompts,
+		);
+
+	const scope = page.getByRole('combobox', {
+		name: 'Workspace for this thread',
+		exact: true,
+	});
+	await choose(scope, {label: 'Standalone'});
+	await expect.poll(async () => (await prompts()).length).toBe(1);
+	expect((await prompts())[0]).toContain('Side chat 1');
+	await expect(sideInput).toHaveValue('unsent side draft');
+	await expect(page.locator('.shell-breadcrumb')).toHaveCount(0);
+
+	// Declining active-project relocation also protects the unsent side-chat draft.
+	await app.evaluate(({dialog}) => {
+		const state = globalThis as unknown as {openDialogCalls: number};
+		state.openDialogCalls = 0;
+		dialog.showOpenDialog = (async () => {
+			state.openDialogCalls++;
+			return {canceled: true, filePaths: []};
+		}) as typeof dialog.showOpenDialog;
+	});
+	await page
+		.getByRole('button', {name: 'command palette', exact: true})
+		.click();
+	await page
+		.getByRole('combobox', {name: 'find a thread or action', exact: true})
+		.fill('locate project project');
+	await page
+		.getByRole('option', {name: /locate project project/})
+		.first()
+		.click();
+	await expect.poll(async () => (await prompts()).length).toBe(2);
+	expect((await prompts())[1]).toContain('Side chat 1');
+	expect(
+		await app.evaluate(
+			() =>
+				(globalThis as unknown as {openDialogCalls: number}).openDialogCalls,
+		),
+	).toBe(0);
+	await expect(sideInput).toHaveValue('unsent side draft');
+
+	await page.evaluate(() => {
+		(window as unknown as {confirmAnswer: boolean}).confirmAnswer = true;
+	});
+	await choose(scope, {label: 'Standalone'});
+	await expect.poll(async () => (await prompts()).length).toBe(3);
+	await expect(page.locator('.shell-breadcrumb')).toHaveText('· standalone');
+});
+
+test('FILE-13 declining a same-project reopen after an ACP stop preserves unsaved edits and side-chat drafts', async () => {
+	await start();
+	await openFiles();
+	await item('README.md').click();
+	const preview = page.getByRole('region', {name: 'preview of README.md'});
+	const editor = preview.locator('.cm-content');
+	await expect(editor).toBeVisible();
+	await editor.click();
+	await editor.press('End');
+	await page.keyboard.type('unsaved reopen edit');
+	await expect(page.getByRole('button', {name: 'save file'})).toBeVisible();
+
+	await page.evaluate(() => {
+		const state = window as unknown as {
+			confirmPrompts: string[];
+			confirmAnswer: boolean;
+		};
+		state.confirmPrompts = [];
+		state.confirmAnswer = false;
+		window.confirm = (message?: string) => {
+			state.confirmPrompts.push(String(message ?? ''));
+			return state.confirmAnswer;
+		};
+	});
+	const prompts = () =>
+		page.evaluate(
+			() => (window as unknown as {confirmPrompts: string[]}).confirmPrompts,
+		);
+
+	await app.evaluate(({dialog}, folder) => {
+		dialog.showOpenDialog = (async () => ({
+			canceled: false,
+			filePaths: [folder],
+		})) as typeof dialog.showOpenDialog;
+	}, project);
+
+	const addFolder = page.getByRole('button', {
+		name: 'Add a project folder',
+		exact: true,
+	});
+	// While the active project is already ready, re-selecting it is a no-op with no prompt.
+	await addFolder.click();
+	await expect(
+		page.getByRole('status', {name: 'project trust feedback'}),
+	).toContainText('project ready: project');
+	expect(await prompts()).toEqual([]);
+	await expect(editor).toContainText('unsaved reopen edit');
+
+	// Stop the active project's ACP process so reopening triggers a trust-clearing probe.
+	const projectId = await page.evaluate(async () => {
+		const {desktop} = window as unknown as {desktop: DesktopApi};
+		const listed = await desktop.listProjects({});
+		if (!listed.ok || !listed.value[0])
+			throw new Error('expected active project');
+		await desktop.stopProject({projectId: listed.value[0].id});
+		return listed.value[0].id;
+	});
+	await expect(
+		page.getByRole('button', {name: 'Reconnect', exact: true}),
+	).toBeVisible();
+
+	// Declining the same-project reopen keeps trust intact and preserves the unsaved file edit.
+	await addFolder.click();
+	await expect.poll(async () => (await prompts()).length).toBe(1);
+	expect((await prompts())[0]).toContain('README.md');
+	await expect(editor).toContainText('unsaved reopen edit');
+	const afterEditRefusal = await page.evaluate(async id => {
+		const {desktop} = window as unknown as {desktop: DesktopApi};
+		const listed = await desktop.listProjects({});
+		return listed.ok
+			? listed.value.find(item => item.id === id)?.trusted
+			: null;
+	}, projectId);
+	expect(afterEditRefusal).toBe(true);
+
+	// Save the file, open a side chat with an unsent draft, and verify declining the same-project reopen protects it too.
+	await page.getByRole('button', {name: 'save file'}).click();
+	await expect(page.getByRole('button', {name: 'save file'})).toHaveCount(0);
+	await page.getByRole('button', {name: 'New tab', exact: true}).click();
+	await page.locator('.launch-actions').getByText('Side chat').click();
+	const sideInput = page
+		.locator('.side-chat')
+		.getByRole('textbox', {name: 'Side chat message'});
+	await sideInput.fill('unsent side reopen draft');
+
+	await addFolder.click();
+	await expect.poll(async () => (await prompts()).length).toBe(2);
+	expect((await prompts())[1]).toContain('Side chat 1');
+	await expect(sideInput).toHaveValue('unsent side reopen draft');
+});
+
+test('FILE-13 the workbench stays mounted but inert while a project switch is pending', async () => {
+	await start();
+	await openFiles();
+	await item('README.md').click();
+	const preview = page.getByRole('region', {name: 'preview of README.md'});
+	const editor = preview.locator('.cm-content');
+	await expect(editor).toBeVisible();
+	const workbench = page.locator('#workspace-workbench');
+	await expect(workbench).not.toHaveAttribute('inert');
+
+	await app.evaluate(({ipcMain}) => {
+		const state = globalThis as unknown as {
+			pendingOpens: number;
+			releaseOpen?: (result: unknown) => void;
+		};
+		state.pendingOpens = 0;
+		state.releaseOpen = undefined;
+		ipcMain.removeHandler('projects:open');
+		ipcMain.handle(
+			'projects:open',
+			() =>
+				new Promise(resolve => {
+					state.pendingOpens++;
+					state.releaseOpen = resolve;
+				}),
+		);
+	});
+
+	const scope = page.getByRole('combobox', {
+		name: 'Workspace for this thread',
+		exact: true,
+	});
+	await choose(scope, {label: 'Standalone'});
+	await expect
+		.poll(() =>
+			app.evaluate(
+				() => (globalThis as unknown as {pendingOpens: number}).pendingOpens,
+			),
+		)
+		.toBe(1);
+	await expect(workbench).toBeVisible();
+	await expect(workbench).toHaveAttribute('inert', '');
+	await expect(workbench).toHaveAttribute('aria-busy', 'true');
+	await expect(editor).toBeVisible();
+	// An inert workbench refuses focus and typing while the switch is in flight.
+	const focusedWhilePending = await editor.evaluate(el => {
+		(el as HTMLElement).focus();
+		return el.matches(':focus-within');
+	});
+	expect(focusedWhilePending).toBe(false);
+	await page.keyboard.type('ignored while pending');
+	await expect(editor).not.toContainText('ignored while pending');
+
+	// If the switch does not complete, the mounted editor becomes editable again.
+	await app.evaluate(() => {
+		(
+			globalThis as unknown as {releaseOpen?: (result: unknown) => void}
+		).releaseOpen?.({
+			ok: true,
+			value: {status: 'cancelled'},
+		});
+	});
+	await expect(workbench).not.toHaveAttribute('inert');
+	await editor.click();
+	await editor.press('End');
+	await page.keyboard.type('kept after cancel');
+	await expect(editor).toContainText('kept after cancel');
+
+	// Save the file, open a side chat, and verify typing in side chat is also blocked while a switch is pending.
+	await page.getByRole('button', {name: 'save file'}).click();
+	await expect(page.getByRole('button', {name: 'save file'})).toHaveCount(0);
+	await page.getByRole('button', {name: 'New tab', exact: true}).click();
+	await page.locator('.launch-actions').getByText('Side chat').click();
+	const sideInput = page
+		.locator('.side-chat')
+		.getByRole('textbox', {name: 'Side chat message'});
+	await expect(sideInput).toBeVisible();
+
+	await choose(scope, {label: 'Standalone'});
+	await expect
+		.poll(() =>
+			app.evaluate(
+				() => (globalThis as unknown as {pendingOpens: number}).pendingOpens,
+			),
+		)
+		.toBe(2);
+	await expect(workbench).toHaveAttribute('inert', '');
+	const sideFocusedWhilePending = await sideInput.evaluate(el => {
+		(el as HTMLElement).focus();
+		return document.activeElement === el;
+	});
+	expect(sideFocusedWhilePending).toBe(false);
+	await page.keyboard.type('ignored side draft');
+	await expect(sideInput).toHaveValue('');
+
+	await app.evaluate(() => {
+		(
+			globalThis as unknown as {releaseOpen?: (result: unknown) => void}
+		).releaseOpen?.({
+			ok: true,
+			value: {status: 'cancelled'},
+		});
+	});
+	await expect(workbench).not.toHaveAttribute('inert');
+	await sideInput.fill('side draft after cancel');
+	await expect(sideInput).toHaveValue('side draft after cancel');
 });
 
 test('SP-07 FILE-11 the tree is fully operable from the keyboard with tree semantics', async () => {

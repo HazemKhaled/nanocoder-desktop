@@ -1,5 +1,8 @@
 import test from 'ava';
-import {createStartModelsController} from '@/renderer/start-models';
+import {
+	createProviderPeers,
+	createStartModelsController,
+} from '@/renderer/start-models';
 import type {IpcResult, StartModels} from '@/shared/ipc';
 
 function list(provider: string, projectId = 'p'): StartModels {
@@ -168,4 +171,135 @@ test('DEC-51 an unconfigured draft offers setup before a model can be chosen', a
 	t.false(before?.modelGate.enabled);
 	t.is(await controller.reload('alpha', 'alpha-2'), 'alpha-2');
 	t.is(controller.startFor('t1')?.model, 'alpha-2');
+});
+
+test('CHAT-10 a provider added in one draft refreshes the other drafts of that project and keeps their choices', async t => {
+	const peers = createProviderPeers();
+	let configured = false;
+	const asked: string[] = [];
+	const bridge = {
+		listStartModels: async ({
+			projectId,
+			provider,
+		}: {
+			projectId: string;
+			provider?: string;
+		}): Promise<IpcResult<StartModels>> => {
+			asked.push(`${projectId}:${provider ?? ''}`);
+			return {
+				ok: true,
+				value:
+					configured || provider
+						? list(provider ?? 'alpha', projectId)
+						: {
+								projectId,
+								providerSetup: true,
+								models: [],
+								providers: [],
+								model: '',
+								provider: '',
+							},
+			};
+		},
+	};
+	const main = createStartModelsController({bridge, onChange() {}, peers});
+	const side = createStartModelsController({bridge, onChange() {}, peers});
+	const elsewhere = createStartModelsController({bridge, onChange() {}, peers});
+	await main.select('p', 'main');
+	await side.select('p', 'side');
+	await elsewhere.select('q', 'other');
+	t.deepEqual(side.getState().controls?.configOptions, []);
+
+	configured = true;
+	asked.length = 0;
+	t.is(await main.reload('alpha'), 'alpha-1');
+	t.deepEqual(asked.sort(), ['p:', 'p:alpha']);
+	t.is(side.getState().controls?.configOptions[0]?.currentValue, 'alpha');
+
+	t.true(await side.setConfig('provider', 'beta'));
+	t.true(await side.setConfig('model', 'beta-2'));
+	asked.length = 0;
+	await main.reload('alpha');
+	t.deepEqual(asked.sort(), ['p:alpha', 'p:beta']);
+	t.deepEqual(side.startFor('side'), {provider: 'beta', model: 'beta-2'});
+	t.is(side.getState().controls?.configOptions[1]?.currentValue, 'beta-2');
+
+	side.dispose();
+	asked.length = 0;
+	await main.reload('alpha');
+	t.deepEqual(asked, ['p:alpha']);
+});
+
+test('CHAT-10 adding a provider from an existing conversation refreshes open side-chat drafts without adopting it on the active thread', async t => {
+	const peers = createProviderPeers();
+	let providers = ['alpha'];
+	const asked: string[] = [];
+	const bridge = {
+		listStartModels: async ({
+			projectId,
+			provider,
+		}: {
+			projectId: string;
+			provider?: string;
+		}): Promise<IpcResult<StartModels>> => {
+			asked.push(`${projectId}:${provider ?? ''}`);
+			const activeProvider = provider ?? providers[0];
+			return {
+				ok: true,
+				value: {
+					projectId,
+					providers: [...providers],
+					provider: activeProvider,
+					model: `${activeProvider}-1`,
+					models: [`${activeProvider}-1`, `${activeProvider}-2`],
+				},
+			};
+		},
+	};
+	const main = createStartModelsController({bridge, onChange() {}, peers});
+	const side = createStartModelsController({bridge, onChange() {}, peers});
+	const elsewhere = createStartModelsController({bridge, onChange() {}, peers});
+	await main.select(null, null);
+	await side.select('p', 'side');
+	await elsewhere.select('q', 'other');
+	t.deepEqual(
+		side
+			.getState()
+			.controls?.configOptions[0]?.options.map(option => option.value),
+		['alpha'],
+	);
+
+	providers = ['alpha', 'beta'];
+	asked.length = 0;
+	t.is(
+		await main.reload('beta', 'beta-1', {projectId: 'p', adopt: false}),
+		null,
+	);
+	t.deepEqual(asked, ['p:']);
+	t.is(main.getState().controls, null);
+	t.deepEqual(
+		side
+			.getState()
+			.controls?.configOptions[0]?.options.map(option => option.value),
+		['alpha', 'beta'],
+	);
+	t.deepEqual(
+		elsewhere
+			.getState()
+			.controls?.configOptions[0]?.options.map(option => option.value),
+		['alpha'],
+	);
+
+	// Even when an empty draft cannot adopt the requested model, peers still refresh.
+	await main.select('p', 'draft');
+	providers = ['alpha', 'beta', 'gamma'];
+	asked.length = 0;
+	t.is(await main.reload('gamma', 'missing-model'), null);
+	t.deepEqual(asked.sort(), ['p:', 'p:gamma']);
+	t.deepEqual(
+		side
+			.getState()
+			.controls?.configOptions[0]?.options.map(option => option.value),
+		['alpha', 'beta', 'gamma'],
+	);
 });

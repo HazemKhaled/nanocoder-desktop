@@ -251,10 +251,16 @@ const bridge = <K extends keyof Bridge>(
 		[method, args] as const,
 	) as ReturnType<Bridge[K]>;
 
-test('refuses a prompt before any project is open', async () => {
-	const result = await bridge('prompt', 'Hello');
+test('refuses a prompt for an unknown project or thread', async () => {
+	const result = await page.evaluate(() =>
+		(window as unknown as {desktop: DesktopApi}).desktop.promptThread({
+			projectId: '11111111-1111-4111-8111-111111111111',
+			threadId: '22222222-2222-4222-8222-222222222222',
+			text: 'Hello',
+		}),
+	);
 	expect(result.ok).toBe(false);
-	expect(result.error?.code).toBe('NOT_FOUND');
+	if (!result.ok) expect(result.error.code).toBe('NOT_FOUND');
 });
 
 test('initialises a trusted folder without eagerly creating a session or asking', async () => {

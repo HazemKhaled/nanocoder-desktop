@@ -23,6 +23,7 @@ export function AppShell({
 	title,
 	logoSrc,
 	threadTitle,
+	threadScope,
 	statusBadges,
 	projectRail,
 	threadRail,
@@ -34,6 +35,7 @@ export function AppShell({
 	findBar,
 	composer,
 	composerPlacement = 'bottom',
+	stage,
 	approvalShelf,
 	palette,
 	workbench,
@@ -46,6 +48,8 @@ export function AppShell({
 	logoSrc?: string;
 	// Undefined on the welcome page, which shows the local workspace eyebrow.
 	threadTitle?: string;
+	// Subtle scope suffix shown beside the thread title when set (e.g. standalone).
+	threadScope?: string;
 	// Header turn status slot.
 	statusBadges?: React.ReactNode;
 	projectRail?: React.ReactNode;
@@ -60,6 +64,8 @@ export function AppShell({
 	findBar?: React.ReactNode;
 	composer?: React.ReactNode;
 	composerPlacement?: 'centred' | 'bottom';
+	// Fills the space below the composer; the footer it gets holds the composer.
+	stage?(footer: React.RefObject<HTMLDivElement | null>): React.ReactNode;
 	approvalShelf?: React.ReactNode;
 	palette?: React.ReactNode;
 	workbench?: {
@@ -68,6 +74,7 @@ export function AppShell({
 		onClose(): void;
 		// Covers the chat at any width, with a way back that ends the expansion.
 		expanded?: boolean;
+		inert?: boolean;
 
 		terminal?: boolean;
 		hidden?: boolean;
@@ -92,6 +99,7 @@ export function AppShell({
 	);
 	const scroller = React.useRef<HTMLDivElement>(null);
 	const content = React.useRef<HTMLDivElement>(null);
+	const footer = React.useRef<HTMLDivElement>(null);
 	const metrics = React.useRef({height: 0, width: 0, content: 0});
 	const lastFollowedTop = React.useRef(0);
 	const [latestFocused, setLatestFocused] = React.useState(false);
@@ -242,6 +250,9 @@ export function AppShell({
 							<h2 title={inThread ? threadTitle : undefined}>
 								{inThread ? threadTitle : 'your projects'}
 							</h2>
+							{inThread && threadScope && (
+								<span className="shell-breadcrumb">· {threadScope}</span>
+							)}
 							{inThread && onOpenThreadMenu && (
 								<button
 									type="button"
@@ -274,6 +285,7 @@ export function AppShell({
 							aria-label="conversation workspace"
 							data-focus-region="transcript"
 							data-composer-placement={composerPlacement}
+							data-stage={stage ? '' : undefined}
 						>
 							{findBar && <div className="shell-find-bar">{findBar}</div>}
 							<div
@@ -396,7 +408,7 @@ export function AppShell({
 									latest
 								</Button>
 							)}
-							<div className="shell-conversation-footer">
+							<div ref={footer} className="shell-conversation-footer">
 								{approvalShelf && (
 									<div
 										className="shell-approval-shelf"
@@ -411,12 +423,15 @@ export function AppShell({
 									</div>
 								)}
 							</div>
+							{stage && <div className="shell-stage">{stage(footer)}</div>}
 						</main>
 					</div>
 					{workbench && (
 						<aside
 							id="workspace-workbench"
 							hidden={workbench.hidden}
+							inert={workbench.inert || undefined}
+							aria-busy={workbench.inert || undefined}
 							className="shell-workbench"
 							aria-label={workbench.title}
 							data-shell-slot="workbench"

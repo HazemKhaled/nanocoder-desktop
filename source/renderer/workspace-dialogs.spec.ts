@@ -451,6 +451,11 @@ test('each workspace dialog titles itself in the shared shell', t => {
 	t.true(settingsHtml.includes('class="app-shell dialog-shell--settings"'));
 	t.true(settingsHtml.includes('>appearance</h2>'));
 	t.true(settingsHtml.includes('aria-label="back to workspace"'));
+	const profileHtml = renderToStaticMarkup(
+		createElement(WorkspaceDialogs, dialogs('profile')),
+	);
+	t.true(profileHtml.includes('class="app-shell dialog-shell--settings"'));
+	t.true(profileHtml.includes('>profile</h2>'));
 });
 
 test('#204 a dialog opened over settings keeps settings mounted and hidden underneath it', t => {
@@ -474,4 +479,69 @@ test('#204 a dialog opened over settings keeps settings mounted and hidden under
 		createElement(WorkspaceDialogs, dialogs('settings')),
 	);
 	t.true(settings.includes('<div class="settings-host">'));
+});
+
+test('runtime settings say where providers and models are set up, and match advertised provider capabilities', t => {
+	const baseHtml = renderToStaticMarkup(
+		createElement(WorkspaceDialogs, dialogs('runtime')),
+	).replaceAll('<!-- -->', '');
+	const heading = baseHtml.indexOf('<h4>Providers and models</h4>');
+	t.true(heading > baseHtml.indexOf('<h4>Agent connection</h4>'));
+	const baseNote = baseHtml.slice(heading);
+	t.true(baseNote.includes('Nanocoder keeps your providers, models and keys.'));
+	t.true(baseNote.includes('The desktop never stores a key.'));
+	t.false(baseNote.includes('<strong>+ Add provider</strong>'));
+	t.true(baseNote.includes('<code>nanocoder</code>'));
+	t.true(baseNote.includes('<code>/settings providers</code>'));
+
+	const baseDialogs = dialogs('runtime');
+	const withSetup = renderToStaticMarkup(
+		createElement(WorkspaceDialogs, {
+			...baseDialogs,
+			runtime: {
+				...baseDialogs.runtime,
+				processState: {
+					projectId: gates.projectId,
+					status: 'ready',
+					reason: null,
+					runtime,
+					agent: {
+						...agent,
+						capabilities: {...agent.capabilities, providerSetup: true},
+					},
+					gates,
+					activeThreadId: null,
+					exit: null,
+					restart: {attempt: 0, limit: 3, nextDelayMs: null, exhausted: false},
+				},
+			},
+		}),
+	).replaceAll('<!-- -->', '');
+	const setupNote = withSetup.slice(
+		withSetup.indexOf('<h4>Providers and models</h4>'),
+	);
+	t.true(setupNote.includes('<strong>+ Add provider</strong>'));
+	t.true(setupNote.includes('<code>/settings providers</code>'));
+});
+
+test('a rejected runtime lookup shows its alert and check again recovery action in Runtime settings', t => {
+	const html = renderToStaticMarkup(
+		createElement(RuntimeDialogBody, {
+			...runtimeProps,
+			runtime: {
+				ok: false,
+				error: {
+					code: 'UNAVAILABLE',
+					message: 'Nanocoder runtime details could not be checked',
+					retryable: true,
+				},
+			},
+		}),
+	);
+	t.true(
+		html.includes(
+			'<p role="alert">Nanocoder runtime details could not be checked</p>',
+		),
+	);
+	t.true(html.includes('>check again</button>'));
 });
