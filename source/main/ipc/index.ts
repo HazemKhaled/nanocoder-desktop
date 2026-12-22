@@ -38,6 +38,7 @@ import {createWorkspaceControls} from '@/main/controls/workspace-controls';
 import {confirmYolo} from '@/main/controls/yolo-consent';
 import {resolveAttachments} from '@/main/files/attachments';
 import {checkpointFiles, resolveCheckpoint} from '@/main/files/checkpoints';
+import {refuseStandalone} from '@/main/files/project-access';
 import {createFilesRuntime, type FilesRuntime} from '@/main/files/runtime';
 import {registerBrowserHandlers} from '@/main/ipc/browser';
 import {clipboardWriteSchema, writeClipboard} from '@/main/ipc/clipboard';
@@ -67,6 +68,12 @@ import {
 	createProjectService,
 	registerProject,
 } from '@/main/projects/project-service';
+import {
+	createStandaloneWorkspace,
+	folderProject,
+	runtimeLookupRoots,
+	type StandaloneWorkspace,
+} from '@/main/projects/standalone';
 import {isAllowedOrigin} from '@/main/security';
 import {AgentCommandObserver} from '@/main/terminal/agent-command';
 import {TerminalService} from '@/main/terminal/terminal-service';
@@ -94,18 +101,22 @@ const bundledRuntime = () =>
 	app.isPackaged
 		? bundledRuntimePaths(process.resourcesPath, process.platform)
 		: undefined;
-const lookupRuntime = createLookup(() =>
-	resolveNanocoder({
+let standalone: StandaloneWorkspace | undefined;
+const lookupRuntime = createLookup(async () => {
+	const untrustedRoots = standalone
+		? await untilAborted(standalone.lookupRoots(), runtimeDiscovery.signal)
+		: runtimeLookupRoots(
+				workspaceServices.store?.projects.list() ?? [],
+				app.getPath('userData'),
+			);
+	return resolveNanocoder({
 		env: process.env,
 		platform: process.platform,
 		bundled: bundledRuntime(),
-		untrustedRoots:
-			workspaceServices.store?.projects
-				.list()
-				.map(project => project.canonicalRoot) ?? [],
+		untrustedRoots,
 		signal: runtimeDiscovery.signal,
-	}),
-);
+	});
+});
 let supervisor: ProjectSupervisor | undefined;
 let activeProjectId: string | undefined;
 let rendererAttachment = new AbortController();
@@ -412,6 +423,14 @@ export function registerIpcHandlers(
 	promptRecallKey?: Uint8Array,
 ): void {
 	appOrigins = allowedOrigins;
+	standalone = services.store
+		? createStandaloneWorkspace({
+				store: services.store,
+				userData: app.getPath('userData'),
+			})
+		: undefined;
+	// A moved app data folder starts moving here; runtime discovery awaits the same relocation.
+	if (standalone) void standalone.relocate().catch(() => undefined);
 	if (services.store) {
 		const store = services.store;
 		const sites = new SiteAccess({
@@ -427,7 +446,7 @@ export function registerIpcHandlers(
 			emit: sendTerminalEvent,
 		});
 		browser = new BrowserTabs({
-			project: id => store.projects.get(id),
+			project: id => folderProject(store.projects.get(id)),
 			emit: sendBrowserEvent,
 			publicSites: () => store.getSettings().publicBrowsingEnabled,
 			downloadsPath: () => app.getPath('downloads'),
@@ -498,7 +517,11 @@ export function registerIpcHandlers(
 				},
 				homeDir: homedir(),
 				confirmTrust,
-				mcpServers: projectId => browserServer?.forProject(projectId),
+				prepareLaunch: standalone?.forLaunch,
+				mcpServers: projectId =>
+					folderProject(services.store?.projects.get(projectId))
+						? browserServer?.forProject(projectId)
+						: undefined,
 				// Without a store to say otherwise, Nanocoder's own browser stays off (DEC-48).
 				disabledTools: () =>
 					services.store?.getSettings().nanocoderBrowserEnabled === true
@@ -640,6 +663,7 @@ export function registerIpcHandlers(
 				? createProjectService({
 						store: services.store,
 						chooseRoot: chooseProjectRoot,
+						standalone,
 						supervisor: {
 							probeProject: (...args) => ownedSupervisor.probeProject(...args),
 							stop: stopProject,
@@ -878,7 +902,9 @@ export function registerIpcHandlers(
 			// Record HEAD around the turn and which files it edited (GIT-05, GIT-12).
 			// None of it runs ahead of the prompt, so a cancel always finds the turn.
 			promptThread: async request => {
-				const tracker = filesRuntime?.tracker;
+				const tracker = folderProject(store?.projects.get(request.projectId))
+					? filesRuntime?.tracker
+					: undefined;
 				const tracking = tracker?.begin(request.projectId, request.threadId);
 				let succeeded = false;
 				let preDispatch = false;
@@ -943,6 +969,7 @@ export function registerIpcHandlers(
 		checkpointSchema,
 		async (request): Promise<CheckpointResult> => {
 			const {projectId, threadId} = request;
+			refuseStandalone(store?.projects.get(projectId));
 			const files = filesRuntime?.files;
 			const operations = threads?.projectOperations;
 			const thread = store?.threads.get(projectId, threadId);
@@ -1043,8 +1070,11 @@ export function registerIpcHandlers(
 		projectId => sendFilesEvent({type: 'review-changed', projectId}),
 		root => {
 			if (store)
-				registerProject(store, root, id =>
-					ownedSupervisor?.publishProjectsChanged(id),
+				registerProject(
+					store,
+					root,
+					id => ownedSupervisor?.publishProjectsChanged(id),
+					standalone?.reserves,
 				);
 		},
 		(projectId, work) => {
@@ -1068,6 +1098,7 @@ export function registerIpcHandlers(
 				{signal: rendererAttachment.signal},
 			);
 		},
+		standalone?.reserves,
 	);
 	registerTerminalHandlers(registerHandler, allowedOrigins, terminal);
 	registerBrowserHandlers(registerHandler, allowedOrigins, browser);

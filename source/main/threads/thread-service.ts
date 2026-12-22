@@ -550,7 +550,9 @@ export function createThreadService(
 		} catch {
 			throw new IpcFailure(
 				'DENIED',
-				'The project root changed; locate and trust the folder again',
+				project.scope === 'standalone'
+					? 'This thread ran in an earlier standalone folder; start a new standalone thread'
+					: 'The project root changed; locate and trust the folder again',
 			);
 		}
 		return project;
@@ -896,9 +898,15 @@ export function createThreadService(
 		},
 		createThread: async ({projectId, reuseDraftId, backgroundRoot}) => {
 			const project = getProject(projectId);
+			// Standalone threads follow the default mode chosen in settings (DEC-62).
+			const startMode =
+				project.scope === 'standalone'
+					? options.store.getSettings().defaultMode
+					: project.defaultMode;
 			if (
 				backgroundRoot !== undefined &&
-				(reuseDraftId ||
+				(project.scope !== 'project' ||
+					reuseDraftId ||
 					!project.trusted ||
 					project.canonicalRoot !== backgroundRoot ||
 					project.sessionCwd !== backgroundRoot)
@@ -912,7 +920,8 @@ export function createThreadService(
 				row?.runState === 'new' &&
 				row.archiveState === 'active' &&
 				row.nanocoderSessionId === null &&
-				row.mode === project.defaultMode &&
+				row.sessionCwd === project.sessionCwd &&
+				row.mode === startMode &&
 				row.title === 'new thread' &&
 				pending.get(projectId) !== row.id &&
 				!composerTurns.has(row.id) &&
@@ -941,7 +950,7 @@ export function createThreadService(
 				runState: 'new',
 				lastActivityAt: now(),
 				sessionCwd: project.sessionCwd,
-				mode: backgroundRoot === undefined ? project.defaultMode : 'normal',
+				mode: backgroundRoot === undefined ? startMode : 'normal',
 				viewOnlyReason: null,
 			};
 			saveThread(thread);
@@ -1748,6 +1757,7 @@ export function createThreadService(
 		},
 		discoverSessions: async ({projectId}) => {
 			const project = getProject(projectId);
+			if (project.scope !== 'project') return [];
 			return operation(projectId, async signal => {
 				discoveries.delete(projectId);
 				let discovery: DiscoverySnapshot | undefined;
@@ -1801,7 +1811,11 @@ export function createThreadService(
 		},
 		importSession: async ({projectId, sessionId: input}) => {
 			const sessionId = validate(nanocoderSessionIdSchema, input);
-			getProject(projectId);
+			if (getProject(projectId).scope !== 'project')
+				throw new IpcFailure(
+					'DENIED',
+					'Standalone threads cannot import saved sessions',
+				);
 			return runMetadataOperation(projectId, 'import-session', async lease => {
 				const existingOwner = () => {
 					const existing = options.store.threads.getBySessionId(sessionId);

@@ -4,10 +4,14 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
+	realpathSync,
 	renameSync,
+	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'ava';
 import {IpcFailure} from '@/main/ipc/handle-request';
@@ -25,6 +29,9 @@ import {
 import {connectProject} from '@/main/nanocoder/open-project';
 import {type Resolution, resolveNanocoder} from '@/main/nanocoder/runtime';
 import {ProjectSupervisor} from '@/main/nanocoder/supervisor';
+import {createStandaloneWorkspace} from '@/main/projects/standalone';
+import {desktopStoreFactory} from '@/main/store';
+import {createNodeSqliteDriver} from '@/main/store/node-sqlite';
 import type {ProjectControls, ProjectEvent, ProjectInfo} from '@/shared/ipc';
 
 const runtime = {
@@ -43,6 +50,7 @@ const project = (mode?: string): ProjectInfo => {
 		trusted: true,
 		defaultMode: 'normal',
 		availability: 'available',
+		scope: 'project',
 		createdAt: '',
 		lastOpenedAt: '',
 	};
@@ -1091,6 +1099,133 @@ symlinkTest(
 	},
 );
 
+test('DEC-62 the launch check runs before every start and before trust is saved', async t => {
+	const refused = project('untrusted');
+	const checked: string[] = [];
+	let refuse = false;
+	const supervisor = make({
+		prepareLaunch: candidate => ({
+			verifyLaunch: async () => {
+				checked.push(candidate.id);
+				if (refuse)
+					throw new IpcFailure(
+						'DENIED',
+						'The standalone workspace changed; open it again',
+					);
+			},
+			confirmTrust: ask => ask,
+		}),
+		confirmTrust: async () => {
+			refuse = true;
+			return true;
+		},
+	});
+	t.teardown(() => supervisor.close());
+	const state = await supervisor.probeProject(refused);
+	t.is(state.status, 'failed');
+	t.regex(state.reason ?? '', /standalone workspace changed/);
+	t.false(existsSync(`${refused.canonicalRoot}/.fake-trusted`));
+	t.true(checked.length > 1);
+	t.true(checked.every(id => id === refused.id));
+	const blocked = project();
+	let launches = 0;
+	const stopped = make({
+		prepareLaunch: () => ({
+			verifyLaunch: async () => {
+				throw new IpcFailure(
+					'DENIED',
+					'This folder is kept for standalone threads',
+				);
+			},
+			confirmTrust: ask => ask,
+		}),
+		connect: async options => {
+			launches++;
+			return connectProject(options);
+		},
+	});
+	t.teardown(() => stopped.close());
+	t.is((await stopped.ensureProcess(blocked)).status, 'failed');
+	t.is(launches, 0);
+});
+
+(process.platform === 'win32' ? test.skip : test)(
+	'DEC-62 concurrent project confirmation never lets a replaced standalone folder receive automatic trust',
+	async t => {
+		const userData = realpathSync.native(
+			mkdtempSync(path.join(tmpdir(), 'nd-sup-standalone-')),
+		);
+		t.teardown(() => rmSync(userData, {recursive: true, force: true}));
+		const store = await desktopStoreFactory.open({
+			databasePath: path.join(userData, 'desktop.sqlite'),
+			driver: createNodeSqliteDriver(),
+		});
+		t.teardown(() => store.close());
+		const workspace = createStandaloneWorkspace({store, userData});
+		const standalone = await workspace.project();
+		const now = new Date().toISOString();
+		const other = {
+			...project('untrusted'),
+			createdAt: now,
+			lastOpenedAt: now,
+		};
+		store.projects.save(other);
+
+		const standaloneConfirmed = deferred<void>();
+		const allowBeforeGrant = deferred<void>();
+		const otherConfirmed = deferred<void>();
+		let standaloneGranted = false;
+
+		const supervisor = make({
+			prepareLaunch: workspace.forLaunch,
+			confirmTrust: async (_refusal, root) => {
+				if (root === other.canonicalRoot) {
+					otherConfirmed.resolve();
+					return false;
+				}
+				return false;
+			},
+			connect: async options => {
+				if (options.root !== standalone.canonicalRoot)
+					return connectProject(options);
+				const ok = await options.confirmTrust({
+					reason: 'not-trusted',
+					summary: 'Directory is not trusted.',
+					reviewed: {
+						status: 'not-trusted',
+						summary: null,
+						fingerprint: 'fingerprint-1',
+					},
+				});
+				t.true(ok);
+				standaloneConfirmed.resolve();
+				await allowBeforeGrant.promise;
+				await options.beforeLaunch?.();
+				standaloneGranted = true;
+				return {status: 'untrusted', message: 'unexpected grant'};
+			},
+		});
+		t.teardown(() => supervisor.close());
+
+		const standaloneProbe = supervisor.probeProject(standalone);
+		await standaloneConfirmed.promise;
+		const otherProbe = supervisor.probeProject(other);
+		await otherConfirmed.promise;
+		// Swap the standalone directory for a fresh empty directory (different inode, same fingerprint).
+		renameSync(standalone.canonicalRoot, `${standalone.canonicalRoot}-old`);
+		mkdirSync(standalone.canonicalRoot, {mode: 0o700});
+		allowBeforeGrant.resolve();
+
+		const [standaloneState, otherState] = await Promise.all([
+			standaloneProbe,
+			otherProbe,
+		]);
+		t.is(standaloneState.status, 'failed');
+		t.regex(standaloneState.reason ?? '', /standalone workspace changed/);
+		t.false(standaloneGranted);
+		t.is(otherState.status, 'untrusted');
+	},
+);
 test('a cleanup failure waits for all other project cleanup before rejecting', async t => {
 	const supervisor = make();
 	const a = project();
