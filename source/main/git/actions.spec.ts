@@ -71,7 +71,9 @@ function fixture(t: ExecutionContext, initial = 'original') {
 	const base = realpathSync.native(
 		mkdtempSync(path.join(tmpdir(), 'nd-git-actions-')),
 	);
-	t.teardown(() => rmSync(base, {recursive: true, force: true}));
+	t.teardown(() =>
+		rmSync(base, {recursive: true, force: true, maxRetries: 10}),
+	);
 	const root = path.join(base, 'repo');
 	const git = (...args: string[]) =>
 		execFileSync('git', ['-C', root, ...args], {encoding: 'utf8'}).trim();
@@ -142,6 +144,14 @@ function selectionFixture(t: ExecutionContext, initial = 'original\n') {
 		},
 	};
 }
+
+test('GIT-03 stage a replacement when the same path has a staged deletion', async t => {
+	const {act, file, git} = selectionFixture(t);
+	git('rm', '--cached', 'file.txt');
+	writeFileSync(file, 'replacement\n');
+	await act({projectId, action: 'stage', path: 'file.txt'});
+	t.is(git('show', ':file.txt'), 'replacement');
+});
 
 test('GIT-16 stage and unstage one adjacent addition without touching the working file', async t => {
 	const {act, file, git, select, confirmations} = selectionFixture(t);

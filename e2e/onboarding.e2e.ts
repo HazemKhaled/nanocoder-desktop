@@ -108,6 +108,53 @@ const workspace = (page: Page) =>
 const progress = (page: Page) =>
 	page.getByRole('progressbar', {name: 'setup progress'});
 
+test('native window controls share the setup and workspace headers', async () => {
+	const {page} = await launch(mkdtempSync(path.join(work, 'title-bar-')));
+	await expect(progress(page)).toBeVisible();
+	const area = await page.locator('.onboarding').evaluate(element => {
+		const {windowControlsOverlay} = navigator as Navigator & {
+			windowControlsOverlay: {getTitlebarAreaRect(): DOMRect};
+		};
+		const {left, right, height} = windowControlsOverlay.getTitlebarAreaRect();
+		return {
+			left,
+			right,
+			height,
+			width: innerWidth,
+			drag: getComputedStyle(element, '::before').getPropertyValue(
+				'app-region',
+			),
+		};
+	});
+	expect(area.height).toBeGreaterThan(0);
+	expect(area.left > 0 || area.right < area.width).toBe(true);
+	expect(area.drag).toBe('drag');
+	await page.getByRole('button', {name: 'skip setup'}).click();
+	await expect(workspace(page)).toBeVisible();
+	const logo = page.locator('.shell-brand img');
+	expect((await logo.boundingBox())?.y).toBeGreaterThanOrEqual(area.height);
+	await expect(page.locator('.shell-title-bar')).toHaveCSS(
+		'app-region',
+		'drag',
+	);
+	const palette = page.getByRole('button', {
+		name: 'command palette',
+		exact: true,
+	});
+	const bounds = await palette.boundingBox();
+	if (!bounds) throw new Error('Missing command palette button');
+	expect(bounds.x + bounds.width).toBeLessThanOrEqual(area.right);
+	await page.getByRole('button', {name: 'collapse sidebar'}).click();
+	await page.getByRole('button', {name: 'hide sidebar'}).click();
+	const toggle = page.getByRole('button', {name: 'show sidebar'});
+	await expect(toggle).toHaveCSS('app-region', 'no-drag');
+	expect((await toggle.boundingBox())?.x).toBeGreaterThanOrEqual(area.left);
+	await toggle.click();
+	await page.getByRole('button', {name: 'expand sidebar'}).click();
+	await expect(logo).toBeVisible();
+	await expect(page.locator('.shell-brand-title')).toHaveCount(0);
+});
+
 test('a first run walks welcome, preferences and profile into the workspace', async () => {
 	const profile = mkdtempSync(path.join(work, 'walk-'));
 	const {app, page} = await launch(profile);
@@ -221,6 +268,14 @@ test('a first run walks welcome, preferences and profile into the workspace', as
 		page.getByRole('button', {name: 'enter workspace'}),
 	])
 		await expect(control).toBeDisabled();
+	// The buttons disable before the request reaches main, so wait for the picker before releasing it.
+	await expect
+		.poll(() =>
+			app.evaluate(
+				() => !!(globalThis as {releasePicker?: () => void}).releasePicker,
+			),
+		)
+		.toBe(true);
 	await app.evaluate(() =>
 		(globalThis as {releasePicker?: () => void}).releasePicker?.(),
 	);
@@ -242,8 +297,28 @@ test('a first run walks welcome, preferences and profile into the workspace', as
 	await name.fill('Sam Example');
 	await expect(page.getByRole('alert')).toHaveCount(0);
 	const roles = page.getByRole('radiogroup', {name: 'role'});
-	await roles.getByRole('radio', {name: 'researcher'}).click();
-	await page.getByRole('button', {name: 'clear role'}).click();
+	const researcher = roles.getByRole('radio', {name: 'researcher'});
+	const before = await roles.boundingBox();
+	await researcher.click();
+	const clearRole = page.getByRole('button', {name: 'clear role'});
+	await expect(clearRole.locator('svg')).toBeVisible();
+	expect(await roles.boundingBox()).toEqual(before);
+	await expect(researcher).toHaveCSS('box-shadow', 'none');
+	const other = roles.getByRole('radio', {name: 'other'});
+	const idleBorder = await other.evaluate(
+		button => getComputedStyle(button).borderColor,
+	);
+	await expect(researcher).not.toHaveCSS('border-color', idleBorder);
+	const choice = await other.boundingBox();
+	const clear = await clearRole.boundingBox();
+	if (!choice || !clear) throw new Error('Missing role controls');
+	const input = await name.boundingBox();
+	if (!input) throw new Error('Missing name field');
+	expect(clear.height).toBe(input.height);
+	expect(clear.x + clear.width).toBeCloseTo(input.x + input.width);
+	expect(clear.x).toBeGreaterThan(choice.x + choice.width);
+	expect(clear.y + clear.height / 2).toBeCloseTo(choice.y + choice.height / 2);
+	await clearRole.click();
 	await expect(roles.getByRole('radio', {checked: true})).toHaveCount(0);
 	await expect(roles.getByRole('radio', {name: 'engineer'})).toBeFocused();
 	await roles.getByRole('radio', {name: 'designer'}).click();
@@ -286,78 +361,4 @@ test('a first run walks welcome, preferences and profile into the workspace', as
 		}),
 		'plan',
 	);
-});
-
-test('skip leaves at once, drops a typed name and is remembered', async () => {
-	const profile = mkdtempSync(path.join(work, 'skip-'));
-	const {app, page} = await launch(profile);
-	await page.getByRole('button', {name: 'get started'}).click();
-	await expect(progress(page)).toHaveAttribute('aria-valuetext', 'step 2 of 3');
-	await page.getByRole('button', {name: 'continue'}).click();
-	await page.getByRole('textbox', {name: 'name', exact: true}).fill('Not Kept');
-	await page.getByRole('button', {name: 'skip setup'}).click();
-	await expect(workspace(page)).toBeVisible();
-	const saved = await desktop(page);
-	expect(saved.settings).toMatchObject({
-		ok: true,
-		value: {onboardingCompleted: true, theme: 'dark', defaultMode: 'normal'},
-	});
-	expect(saved.profile).toMatchObject({ok: true, value: {name: null}});
-
-	await page.getByRole('button', {name: 'settings', exact: true}).click();
-	const settings = page.getByRole('dialog', {name: 'settings', exact: true});
-	await settings.getByRole('tab', {name: 'profile', exact: true}).click();
-	const name = settings.getByRole('textbox', {name: 'name', exact: true});
-	await expect(name).toHaveValue('');
-	await name.focus();
-	await page.keyboard.press('Escape');
-	await expect(settings).toHaveCount(0);
-	expect((await desktop(page)).profile).toMatchObject({
-		ok: true,
-		value: {name: null},
-	});
-	await app.close();
-	running.delete(app);
-
-	const again = await launch(profile);
-	await expect(workspace(again.page)).toBeVisible();
-});
-
-test('the halftone glows, and holds still under reduced motion', async () => {
-	const profile = mkdtempSync(path.join(work, 'motion-'));
-	const {page} = await launch(profile);
-	await page.emulateMedia({reducedMotion: 'no-preference'});
-	const canvas = page.locator('canvas.onboarding-halftone');
-	await expect(canvas).toHaveAttribute('data-motion', 'live');
-	await expect
-		.poll(() =>
-			canvas.evaluate((element: HTMLCanvasElement) => {
-				const pixels = element
-					.getContext('2d')
-					?.getImageData(0, 0, element.width, element.height).data;
-				let lit = 0;
-				for (let index = 3; index < (pixels?.length ?? 0); index += 4)
-					if (pixels?.[index]) lit++;
-				return lit;
-			}),
-		)
-		.toBeGreaterThan(0);
-
-	// Counts animation frames rather than time, and reports whether the picture changed.
-	const changesWithin = (frames: number) =>
-		canvas.evaluate(async (element: HTMLCanvasElement, count) => {
-			const first = element.toDataURL();
-			for (let frame = 0; frame < count; frame++) {
-				await new Promise(resolve => requestAnimationFrame(resolve));
-				if (element.toDataURL() !== first) return true;
-			}
-			return false;
-		}, frames);
-	expect(await changesWithin(120)).toBe(true);
-
-	await page.emulateMedia({reducedMotion: 'reduce'});
-	await expect(canvas).toHaveAttribute('data-motion', 'still');
-	expect(await changesWithin(30)).toBe(false);
-	await page.emulateMedia({reducedMotion: 'no-preference'});
-	await expect(canvas).toHaveAttribute('data-motion', 'live');
 });

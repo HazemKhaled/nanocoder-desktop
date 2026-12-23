@@ -1,4 +1,4 @@
-import {FoldVertical, Lightbulb} from 'lucide-react';
+import {FoldVertical, Lightbulb, ListChecks} from 'lucide-react';
 import * as React from 'react';
 import {AgentMarkdown, LocalUrlContext} from '@/renderer/agent-markdown';
 import {CopyButton, CopyContext, type CopyText} from '@/renderer/copy-button';
@@ -7,6 +7,8 @@ import {SentAttachments} from '@/renderer/sent-attachments';
 import {StreamAnnouncements} from '@/renderer/stream-announcements';
 import {SubagentRunCard} from '@/renderer/subagent-run-card';
 import {
+	isLookup,
+	LookupGroup,
 	ToolGroupLabel,
 	type ToolItem,
 	ToolLine,
@@ -185,7 +187,9 @@ function indexStream(items: readonly TranscriptItem[], includeLast: boolean) {
 	const runPositions: number[] = [];
 	const rows: ActivityRow[] = [];
 	let consecutive: ToolItem[] | undefined;
+	let lookups: ToolItem[] | undefined;
 	let turnStart = -1;
+	let stopIndex: number | undefined;
 	let lastTool: ToolItem | undefined;
 	let lastFailure = -1;
 	let runs = 0;
@@ -193,19 +197,28 @@ function indexStream(items: readonly TranscriptItem[], includeLast: boolean) {
 	for (const [index, item] of items.entries()) {
 		if (isSubagentRun(item)) runs++;
 		runPositions.push(runs);
-		if (
+		if (item.kind === 'tool' && isLookup(item)) {
+			consecutive = undefined;
+			if (!lookups) {
+				lookups = [];
+				rows.push({index, tools: lookups, lookup: true});
+			}
+			lookups.push(item);
+		} else if (
 			item.kind === 'tool' &&
 			item.status === 'completed' &&
 			!item.delegation &&
 			!item.approvalOnly &&
 			!['edit', 'delete', 'move', 'switch_mode'].includes(item.toolKind ?? '')
 		) {
+			lookups = undefined;
 			if (!consecutive || consecutive[0].toolKind !== item.toolKind) {
 				consecutive = [];
 				rows.push({index, tools: consecutive});
 			}
 			consecutive.push(item);
 		} else {
+			lookups = undefined;
 			consecutive = undefined;
 			rows.push({index});
 		}
@@ -213,12 +226,23 @@ function indexStream(items: readonly TranscriptItem[], includeLast: boolean) {
 		if (item.kind === 'user') {
 			if (turnStart < 0) dayTime = item.at;
 			turnStart = index;
+			stopIndex = undefined;
 			lastTool = undefined;
 		}
-		if (item.kind === 'tool') lastTool = item;
+		if (item.kind === 'tool') {
+			lastTool = item;
+			if (
+				item.delegation &&
+				!item.delegation.history &&
+				!item.turnOutcome &&
+				item.status === 'in_progress'
+			)
+				stopIndex ??= index;
+		}
 	}
 	return {
 		turnStart,
+		stopIndex,
 		failedRead:
 			lastTool?.toolKind === 'read' && lastTool.status === 'failed'
 				? lastTool.details?.locations?.[0]?.projectFile
@@ -331,7 +355,7 @@ const StreamRow = React.memo(function StreamRow({
 						data-find-id={transcriptFieldId(rowKey, 'agent')}
 					>
 						<CopyContext.Provider value={active ? undefined : copy}>
-							<AgentMarkdown text={item.text} streaming={streaming} />
+							<AgentMarkdown text={item.text} />
 						</CopyContext.Provider>
 					</div>
 					{answerText !== undefined && (
@@ -439,25 +463,25 @@ const StreamRow = React.memo(function StreamRow({
 			break;
 		}
 		case 'plan':
-			content = (
-				<>
-					<div className="stream-action-heading">
-						Plan
-						{item.content.kind === 'items' &&
-							item.content.entries.length > 0 && (
+			if (item.content.kind === 'items') {
+				const {entries} = item.content;
+				content = (
+					<details
+						className="stream-plan-details"
+						open={inWork || findOpen || undefined}
+					>
+						<summary className="stream-action-heading">
+							<ListChecks size={15} aria-hidden="true" /> Plan
+							{entries.length > 0 && (
 								<span className="stream-plan-count">
-									{
-										item.content.entries.filter(
-											entry => entry.status === 'completed',
-										).length
-									}
-									/{item.content.entries.length}
+									{entries.filter(entry => entry.status === 'completed').length}
+									/{entries.length}
 								</span>
 							)}
-					</div>
-					{item.content.kind === 'items' ? (
+							<span className="stream-disclosure" aria-hidden="true" />
+						</summary>
 						<ol className="stream-plan">
-							{item.content.entries.map((entry, index) => {
+							{entries.map((entry, index) => {
 								const details = `${entry.status.replaceAll('_', ' ')}, ${entry.priority} priority`;
 								const current =
 									active && !stopping && entry.status === 'in_progress';
@@ -477,7 +501,17 @@ const StreamRow = React.memo(function StreamRow({
 								);
 							})}
 						</ol>
-					) : item.content.kind === 'markdown' ? (
+					</details>
+				);
+				break;
+			}
+			content = (
+				<>
+					<div className="stream-action-heading">
+						<ListChecks size={15} aria-hidden="true" />
+						Plan
+					</div>
+					{item.content.kind === 'markdown' ? (
 						<AgentMarkdown text={item.content.text} />
 					) : item.content.projectFile && openFile ? (
 						<p>
@@ -830,7 +864,9 @@ export function ConversationStream({
 				live={inlineActivity && index === transcript.items.length - 1}
 				outcome={index > stream.turnStart ? outcome : undefined}
 				stopping={stopping || localStopping}
-				onStopTurn={onStopTurn ? stopTurn : undefined}
+				onStopTurn={
+					onStopTurn && stream.stopIndex === index ? stopTurn : undefined
+				}
 				notice={index === stream.lastFailure ? failureNotice : undefined}
 				streaming={
 					running &&
@@ -842,20 +878,41 @@ export function ConversationStream({
 	};
 	const found = find?.activeTarget?.itemIndex;
 	const renderActivity = (
-		{index, tools, answerText}: ActivityRow,
+		{index, tools, lookup, answerText}: ActivityRow,
 		inWork = false,
 	) => {
-		if (!tools || tools.length === 1)
+		if (!tools) return renderRow(index, inWork, answerText);
+		const live =
+			running &&
+			!stopping &&
+			!localStopping &&
+			!transcript.permissions.length &&
+			index + tools.length === transcript.items.length;
+		if (tools.length === 1 && !(lookup && live && tools[0].status !== 'failed'))
 			return renderRow(index, inWork, answerText);
 		const reveal =
 			found !== undefined && found >= index && found < index + tools.length;
+		const history = () =>
+			tools.map((_, offset) => renderRow(index + offset, inWork));
+		if (lookup) {
+			return (
+				<LookupGroup
+					key={stream.keys[index]}
+					tools={tools}
+					live={live}
+					reveal={reveal}
+				>
+					{history}
+				</LookupGroup>
+			);
+		}
 		return (
 			<li key={stream.keys[index]} className="stream-tool-group">
 				<details open={reveal || undefined}>
 					<summary>
 						<ToolGroupLabel tools={tools} />
 					</summary>
-					<ol>{tools.map((_, offset) => renderRow(index + offset, inWork))}</ol>
+					<ol>{history()}</ol>
 				</details>
 			</li>
 		);

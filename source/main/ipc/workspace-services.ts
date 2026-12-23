@@ -54,6 +54,7 @@ export type ProjectControlService = ServiceMethods<
 
 export interface WorkspaceServices {
 	store?: DesktopStore;
+	onThemeChanged?: (theme: WorkspaceValues['getSettings']['theme']) => void;
 	projects?: ProjectService;
 	supervisor?: NanocoderSupervisor;
 	threads?: ThreadService;
@@ -63,4 +64,5 @@ export interface WorkspaceServices {
 	restartProject?: (projectId: string) => Promise<SupervisorState>;
 	// Hidden test runs: no operating system notifications.
 	quiet?: boolean;
+	requestWindow?(): void;
 }

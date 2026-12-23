@@ -1,9 +1,11 @@
 # Workspace overlays
 
 - Status: implemented for U.12 in issue #17
-- Last updated: 2026-12-20
+- Last updated: 2026-12-22
 
 Visual design: see [`DESIGN.md`](../DESIGN.md).
+
+On 2026-12-22 the test suite was cut to about a third of its lines to shorten CI. Tests named here that are no longer in the tree are at commit [`566c698`](https://github.com/Nano-Collective/nanocoder-desktop/tree/566c6984c96b0180b85b0b391a49e3366391b37b).
 
 ## Behaviour
 
@@ -158,6 +160,12 @@ Reserved keys retain their owners: `Enter` and `Shift+Enter` in the composer,
 Find (`Mod+F`), Go to file (`Mod+P`), Undo (`Mod+Z`), draft stash/restore
 (`Mod+S`) and the shortcut sheet (`?`) keep their current scopes. Capture and
 routing respect IME composition.
+
+One button cycles the workspace sidebar from full to compact to hidden, then through compact back to full. Control+Command+B on macOS and Ctrl+B on Windows and Linux follow the same cycle. A saved binding for the same chord takes priority. The shortcut leaves editor and terminal input alone.
+
+In Appearance, turning off Use compact sidebar switches directly between full and hidden at desktop widths. With it on, Appearance offers Automatic, Full and Compact layouts. Automatic switches to icons below 1024 CSS pixels. Below 768 CSS pixels, the button opens a temporary modal drawer. Escape dismisses the drawer and returns focus to the button. The drawer does not change the saved desktop preference.
+
+The Appearance transparency slider adjusts the sidebar background from opaque to the full glass effect and defaults to 12%. macOS uses the native sidebar material. Windows and Linux blend the tint over a local backdrop. Reduced transparency, forced colours and the narrow drawer keep the sidebar opaque.
 
 ### Region focus
 

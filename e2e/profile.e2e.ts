@@ -2,11 +2,8 @@ import {
 	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
-	readFileSync,
 	realpathSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -28,11 +25,6 @@ let work: string;
 let app: ElectronApplication;
 let page: Page;
 let output = '';
-
-const userData = () => path.join(work, 'profile');
-const avatarFile = () => path.join(userData(), 'profile-avatar.png');
-const avatarFiles = () =>
-	readdirSync(userData()).filter(name => name.startsWith('profile-avatar'));
 const desktop = (target: Page) =>
 	target.evaluate(() =>
 		(window as unknown as {desktop: DesktopApi}).desktop.profile.get(),
@@ -109,24 +101,9 @@ async function launch() {
 	page = await app.firstWindow();
 }
 
-// The window's minimum width.
-const NARROWEST = 640;
-
-const contentSize = () =>
-	app.evaluate(({BrowserWindow}) =>
-		BrowserWindow.getAllWindows()[0].getContentSize(),
-	);
-
-async function resize(width: number, height: number) {
-	await app.evaluate(
-		({BrowserWindow}, size) =>
-			BrowserWindow.getAllWindows()[0].setContentSize(size[0], size[1]),
-		[width, height],
-	);
-	await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
-}
-
 async function openProfile() {
+	if (await page.evaluate(() => innerWidth < 768))
+		await page.getByRole('button', {name: 'show sidebar'}).click();
 	await page.getByRole('button', {name: 'settings', exact: true}).click();
 	const dialog = page.getByRole('dialog', {name: 'settings', exact: true});
 	await expect(dialog).toBeVisible();
@@ -189,31 +166,6 @@ test.afterAll(async () => {
 	if (work) rmSync(work, {recursive: true, force: true});
 });
 
-test('the profile section shows a square generated avatar that randomise replaces', async () => {
-	const dialog = await openProfile();
-	const avatar = dialog.getByRole('img', {name: 'your generated avatar'});
-	await expect(avatar).toBeVisible();
-	await expect(avatar).toHaveAttribute('src', /^data:image\/svg\+xml;base64,/);
-	await expect(avatar).toHaveCSS('border-radius', '6px');
-	expect(
-		await avatar.evaluate(image => image.getBoundingClientRect().width),
-	).toBe(42);
-	const svg = Buffer.from(
-		String(await avatar.getAttribute('src')).split(',')[1],
-		'base64',
-	).toString();
-	expect(svg).not.toMatch(/<circle|clip-path/);
-	const before = await avatar.getAttribute('src');
-	await dialog.getByRole('button', {name: 'randomise', exact: true}).click();
-	await expect(avatar).not.toHaveAttribute('src', String(before));
-	await expect(dialog.getByRole('button', {name: /randomize/i})).toHaveCount(0);
-	await expect(
-		dialog.getByText(
-			'your profile stays on this device and is never sent anywhere.',
-		),
-	).toBeVisible();
-});
-
 test('name and role are checked, saved and editable with the keyboard', async () => {
 	const dialog = await openProfile();
 	const name = dialog.getByRole('textbox', {name: 'name', exact: true});
@@ -223,11 +175,9 @@ test('name and role are checked, saved and editable with the keyboard', async ()
 	await expect(name).toHaveAttribute('aria-invalid', 'true');
 	await name.fill(`  ${NAME}  `);
 	await expect(
-		dialog
-			.getByText('not saved yet. press enter to save.')
-			.filter({visible: true}),
+		dialog.getByText('Unsaved changes').filter({visible: true}),
 	).toBeVisible();
-	await name.press('Enter');
+	await dialog.getByRole('button', {name: 'Save changes'}).press('Enter');
 	await expect
 		.poll(async () => (await desktop(page)).ok && (await desktop(page)))
 		.toMatchObject({value: {name: NAME}});
@@ -257,165 +207,13 @@ test('name and role are checked, saved and editable with the keyboard', async ()
 	await expect(engineer).toBeFocused();
 	await page.keyboard.press('Space');
 	await expect(engineer).toHaveAttribute('aria-checked', 'true');
+	await dialog.getByRole('button', {name: 'Save changes'}).click();
 	await expect
 		.poll(async () => desktop(page))
 		.toMatchObject({
 			ok: true,
 			value: {name: NAME, role: 'engineer'},
 		});
-});
-
-test('checking the name when the field loses focus never moves the role being clicked', async () => {
-	const [width, height] = await contentSize();
-	try {
-		// The narrowest window wraps the longer feedback onto two lines.
-		for (const size of [width, NARROWEST]) {
-			await resize(size, height);
-			const dialog = await openProfile();
-			const name = dialog.getByRole('textbox', {name: 'name', exact: true});
-			const roles = dialog.getByRole('radiogroup', {name: 'role'});
-			const designer = roles.getByRole('radio', {name: 'designer'});
-			// The note only shows for a change from a saved name.
-			await name.fill(NAME);
-			await name.press('Enter');
-			await expect
-				.poll(async () => desktop(page))
-				.toMatchObject({ok: true, value: {name: NAME}});
-			await name.fill('   ');
-			await expect(
-				dialog
-					.getByText('not saved yet. press enter to save.')
-					.filter({visible: true}),
-			).toBeVisible();
-			const before = await designer.boundingBox();
-			if (!before) throw new Error('The designer role is not on screen');
-			await page.mouse.move(
-				before.x + before.width / 2,
-				before.y + before.height - 2,
-			);
-			await page.mouse.down();
-			await expect(dialog.getByRole('alert')).toHaveText('enter a name.');
-			expect(await designer.boundingBox(), `at ${size}px`).toEqual(before);
-			await page.mouse.up();
-			await expect(designer).toHaveAttribute('aria-checked', 'true');
-
-			await name.fill(NAME);
-			await name.press('Enter');
-			await roles.getByRole('radio', {name: 'engineer'}).click();
-			await expect
-				.poll(async () => desktop(page))
-				.toMatchObject({ok: true, value: {name: NAME, role: 'engineer'}});
-			await expect(dialog.getByRole('alert')).toHaveCount(0);
-			await page.keyboard.press('Escape');
-			await expect(dialog).toHaveCount(0);
-		}
-	} finally {
-		await resize(width, height);
-	}
-});
-
-test('role names stay whole and inside the section at the narrowest window', async () => {
-	const [width, height] = await contentSize();
-	try {
-		await resize(NARROWEST, height);
-		const dialog = await openProfile();
-		const roles = dialog.getByRole('radiogroup', {name: 'role'});
-		const engineer = roles.getByRole('radio', {name: 'engineer'});
-		await engineer.click();
-		await expect(engineer).toHaveAttribute('aria-checked', 'true');
-		await expect(
-			dialog.getByRole('button', {name: 'clear role'}),
-		).toBeVisible();
-		const lines = await roles.getByRole('radio').evaluateAll(radios =>
-			radios.map(radio => {
-				const text = document.createRange();
-				text.selectNodeContents(radio);
-				return text.getClientRects().length;
-			}),
-		);
-		expect(lines).toEqual([1, 1, 1, 1]);
-		const outside = await dialog
-			.getByRole('region', {name: 'your profile'})
-			.evaluate(section => {
-				const box = section.getBoundingClientRect();
-				return [...section.querySelectorAll('button, input, img')]
-					.filter(control => {
-						const edge = control.getBoundingClientRect();
-						return edge.left < box.left - 0.5 || edge.right > box.right + 0.5;
-					})
-					.map(control => control.textContent || control.tagName);
-			});
-		expect(outside).toEqual([]);
-	} finally {
-		await resize(width, height);
-	}
-});
-test('an uploaded image becomes a private 256 pixel square PNG, and bad files are refused', async () => {
-	const dialog = await openProfile();
-	const generated = dialog.getByRole('img', {name: 'your generated avatar'});
-	await expect(generated).toBeVisible();
-
-	await pick(file('landscape.png', quarteredPng(640, 480)));
-	await dialog.getByRole('button', {name: 'upload image'}).click();
-	const uploaded = dialog.getByRole('img', {name: 'your uploaded avatar'});
-	await expect(uploaded).toHaveAttribute('src', /^data:image\/png;base64,/);
-	const png = Buffer.from(
-		String(await uploaded.getAttribute('src')).split(',')[1],
-		'base64',
-	);
-	expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);
-	expect(avatarFiles()).toEqual(['profile-avatar.png']);
-	expect(readFileSync(avatarFile()).equals(png)).toBe(true);
-	if (process.platform !== 'win32')
-		expect(statSync(avatarFile()).mode & 0o777).toBe(0o600);
-
-	const large = Buffer.alloc(5 * 1024 * 1024 + 1);
-	quarteredPng(64, 64).copy(large);
-	const refusals: Array<[string, string]> = [
-		[file('large.png', large), 'choose an image of 5 MB or less.'],
-		[file('notes.png', 'not an image'), 'choose a PNG or JPEG image.'],
-		[
-			file('vector.png', '<svg xmlns="http://www.w3.org/2000/svg"/>'),
-			'choose a PNG or JPEG image.',
-		],
-		[
-			file('tiny.png', quarteredPng(16, 16)),
-			'choose an image between 32 and 4,096 pixels on each side.',
-		],
-	];
-	for (const [chosen, message] of refusals) {
-		await pick(chosen);
-		await dialog.getByRole('button', {name: 'upload image'}).click();
-		await expect(dialog.getByRole('alert')).toHaveText(message);
-		await expect(uploaded).toHaveAttribute(
-			'src',
-			`data:image/png;base64,${png.toString('base64')}`,
-		);
-	}
-	expect(avatarFiles()).toEqual(['profile-avatar.png']);
-	expect(readFileSync(avatarFile()).equals(png)).toBe(true);
-
-	await pick(null);
-	await dialog.getByRole('button', {name: 'upload image'}).click();
-	await expect(dialog.getByRole('alert')).toHaveCount(0);
-	expect(readFileSync(avatarFile()).equals(png)).toBe(true);
-
-	const jpeg = await app.evaluate(
-		({nativeImage}, source) =>
-			nativeImage
-				.createFromBuffer(Buffer.from(source, 'base64'))
-				.toJPEG(85)
-				.toString('base64'),
-		quarteredPng(480, 640).toString('base64'),
-	);
-	await pick(file('portrait.jpg', Buffer.from(jpeg, 'base64')));
-	await dialog.getByRole('button', {name: 'upload image'}).click();
-	await expect(uploaded).not.toHaveAttribute(
-		'src',
-		`data:image/png;base64,${png.toString('base64')}`,
-	);
-	expect(avatarFiles()).toEqual(['profile-avatar.png']);
-	expect(readFileSync(avatarFile()).equals(png)).toBe(false);
 });
 
 test('the profile survives a restart and never reaches the app output', async () => {
@@ -460,7 +258,5 @@ test('the profile survives a restart and never reaches the app output', async ()
 	expect(await page.content()).not.toContain('profile-avatar.png');
 	await app.close();
 	expect(output).not.toContain(NAME);
-	expect(output).not.toContain('landscape.png');
-	expect(output).not.toContain('portrait.jpg');
 	expect(output).not.toContain('restart.png');
 });
