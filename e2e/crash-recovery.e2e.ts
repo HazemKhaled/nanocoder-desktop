@@ -1,6 +1,7 @@
 import {spawnSync} from 'node:child_process';
 import {
 	copyFileSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	realpathSync,
@@ -112,6 +113,11 @@ test('the app killed in the middle of a turn comes back with that thread interru
 	// Closing a Playwright handle for a process that is already gone can wait forever on Linux and Windows.
 	app = undefined;
 
+	// Chromium on Windows deletes the single-instance lockfile when the last handle closes.
+	if (process.platform === 'win32') {
+		const lock = path.join(work, 'profile', 'lockfile');
+		await expect.poll(() => existsSync(lock)).toBe(false);
+	}
 	mode('reported-usage');
 	page = await launch();
 	const threads = await page.evaluate(async () => {
